@@ -1,0 +1,799 @@
+#!/usr/bin/env python3
+"""myclaude — one Claude Code launcher for every profile, with a shared session list.
+
+Usage:  myclaude [--all] [-- <extra claude args>]
+        eval "$(myclaude --shell-init)"     (in ~/.bashrc or ~/.zshrc) let a picked session
+                                            move your shell to its folder first
+        myclaude --resume-session <id> [--profile NAME] [--model M] [-- <extra claude args>]
+                                            resume one session without the picker
+        myclaude --pins                     list pinned sessions
+        myclaude --autostart [--delay N] [--dry-run]
+                                            open every auto-restart pin as a Ptyxis tab
+                                            (what runs at login)
+        myclaude --launch-pin <session-id>  start one pin (what each tab runs)
+        myclaude --install-autostart | --uninstall-autostart
+                                            add/remove the login entry
+                                            (~/.config/autostart/myclaude-pins.desktop)
+
+Opens a picker in the terminal:
+  1. sessions  — "New session" plus every Claude Code session for THIS folder from EVERY
+                 profile (~/.claude and ~/.claude-profiles/*), newest first, with title,
+                 first/last prompt, git branch, which profile ran it and whether it is open
+                 right now.  `a` switches to recent sessions of ALL folders, with a
+                 folder column; picking one moves to that session's folder first
+                 (your shell too, with the --shell-init function) and resumes it there.
+  2. profile   — which account to run it with (claude.ai logins and API-key profiles).
+Then it starts `claude` (or `claude --resume <id>`) with that profile.
+
+Shared sessions: Claude only resumes sessions stored in its own profile folder. Before
+resuming, myclaude hard-links the session transcript (plus its subagent files and its
+file-history checkpoints) into the chosen profile. A hard link is the same file under two
+names, so whichever profile continues the conversation, all profiles see one history.
+If Claude ever rewrites a file instead of appending, the copies split; myclaude then
+treats the newest copy as the session and keeps the older one as <id>.jsonl.split-<time>.
+
+Pins (auto-restart after reboot): press p on a session to pin it: auto-restart on/off, the
+profile and (optionally) the model to run it with, and whether to resume exactly that
+session or the newest session of its folder (survives /clear). At login `myclaude
+--autostart` opens one terminal tab per enabled pin; a pin whose session is already open
+is skipped. Pins live in ~/.claude-profiles/myclaude-pins.json.
+
+Keys: ↑/↓ or j/k move · Enter choose · p pin · P pinned only · a all folders · r refresh ·
+      Esc/Backspace back · q quit
+"""
+import curses, json, os, re, sys, time
+
+HOME = os.path.expanduser("~")
+PROFILES_DIR = os.environ.get("CLAUDE_PROFILES_DIR", os.path.join(HOME, ".claude-profiles"))
+STATE = os.path.join(PROFILES_DIR, "myclaude-state.json")
+PINS = os.path.join(PROFILES_DIR, "myclaude-pins.json")
+AUTOSTART = os.path.join(HOME, ".config", "autostart", "myclaude-pins.desktop")
+ALL_LIMIT = 60
+MODELS = [None, "fable", "opus", "sonnet", "haiku"]  # None = the profile's own default
+
+
+# ---------------------------------------------------------------- profiles
+def profiles():
+    """[(name, config_dir, kind)] — kind: 'login' | 'api' | 'api (no key yet)'."""
+    out = []
+    cands = [("default", os.path.join(HOME, ".claude"))]
+    if os.path.isdir(PROFILES_DIR):
+        for n in sorted(os.listdir(PROFILES_DIR)):
+            d = os.path.join(PROFILES_DIR, n)
+            if os.path.isdir(d) and (os.path.exists(os.path.join(d, "settings.json"))
+                                     or os.path.isdir(os.path.join(d, "projects"))):
+                cands.append((n, d))
+    for n, d in cands:
+        if not os.path.isdir(d):
+            continue
+        kind = "login"
+        try:
+            s = json.load(open(os.path.join(d, "settings.json")))
+        except Exception:
+            s = {}
+        if s.get("apiKeyHelper"):
+            kf = os.path.join(d, "api-key")
+            kind = "api" if (not os.path.exists(kf) or os.path.getsize(kf) > 0) else "api (no key yet)"
+        elif not os.path.exists(os.path.join(d, ".credentials.json")) and not os.path.exists(os.path.join(d, ".claude.json")):
+            kind = "login (not logged in yet)"
+        out.append((n, d, kind))
+    return out
+
+
+def load_state():
+    try:
+        return json.load(open(STATE))
+    except Exception:
+        return {}
+
+
+def save_state(st):
+    try:
+        tmp = STATE + ".tmp"
+        json.dump(st, open(tmp, "w"), indent=1)
+        os.replace(tmp, STATE)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- pins
+def load_pins():
+    """sessionId -> pin: {profile, model, follow: 'session'|'latest', cwd, title, enabled}."""
+    try:
+        return json.load(open(PINS)).get("pins", {})
+    except Exception:
+        return {}
+
+
+def save_pins(pins):
+    os.makedirs(os.path.dirname(PINS), exist_ok=True)
+    tmp = PINS + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"pins": pins}, f, indent=1)
+    os.replace(tmp, PINS)
+
+
+PIN_FIELDS = ["enabled", "profile", "model", "follow", "title"]
+
+
+def new_pin(sess, st):
+    return {"enabled": True, "profile": sess["profile"], "model": None, "follow": "session",
+            "cwd": sess["cwd"], "title": (sess["title"] or sess["first"])[:40],
+            "pinned_at": time.strftime("%Y-%m-%d %H:%M")}
+
+
+def pin_summary(pin):
+    return (f"{'auto-restart' if pin['enabled'] else 'pinned, auto-restart off'} · profile {pin['profile']}"
+            f" · model {pin.get('model') or 'profile default'}"
+            f" · {'newest session in ' + os.path.basename(pin['cwd'].rstrip('/')) if pin.get('follow') == 'latest' else 'this session'}")
+
+
+def pin_rows(pin, profs):
+    return [("Auto-restart after reboot", "on" if pin["enabled"] else "off"),
+            ("Profile", pin["profile"] + ("" if pin["profile"] in [p[0] for p in profs] else "  (missing!)")),
+            ("Model", pin.get("model") or "profile default"),
+            ("Resume", "newest session in its folder (follows /clear)" if pin.get("follow") == "latest"
+             else "exactly this session"),
+            ("Tab title", pin.get("title", ""))]
+
+
+def cycle_field(pin, field, step, profs):
+    if field == "enabled":
+        pin["enabled"] = not pin["enabled"]
+    elif field == "follow":
+        pin["follow"] = "session" if pin.get("follow") == "latest" else "latest"
+    elif field in ("profile", "model"):
+        opts = [p[0] for p in profs] if field == "profile" else MODELS
+        cur = pin.get(field)
+        i = opts.index(cur) if cur in opts else -step
+        pin[field] = opts[(i + step) % len(opts)]
+
+
+# ---------------------------------------------------------------- launching
+def launch(sess, pname, pdir, model=None, cwd=None, extra=()):
+    """exec claude with the profile: resume sess (made resumable there first) or start new in cwd."""
+    env = dict(os.environ)
+    if os.path.realpath(pdir) == os.path.realpath(os.path.join(HOME, ".claude")):
+        env.pop("CLAUDE_CONFIG_DIR", None)
+    else:
+        env["CLAUDE_CONFIG_DIR"] = pdir
+    cmd = ["claude"]
+    if model:
+        cmd += ["--model", model]
+    if sess:
+        share_into(sess, pdir, profiles())
+        cwd = sess["cwd"] or cwd
+        cmd += ["--resume", sess["sid"]]
+        print(f"myclaude: resuming '{sess['title'] or sess['first'][:60]}' with profile {pname}"
+              + (f", model {model}" if model else ""))
+    else:
+        print(f"myclaude: new session with profile {pname}" + (f", model {model}" if model else ""))
+    if cwd and os.path.isdir(cwd):
+        os.chdir(cwd)
+    sys.stdout.flush()  # exec drops anything still buffered
+    os.execvpe("claude", cmd + list(extra), env)
+
+
+def resolve_pin(sid, pin, profs):
+    """The session a pin should resume now, or None (start fresh in its folder)."""
+    if pin.get("follow") == "latest":
+        found = collect(pin["cwd"], False, profs)
+        return found[0] if found else None
+    found = collect(pin["cwd"], True, profs, only={sid})
+    return found[0] if found else None
+
+
+def cmd_launch_pin(sid):
+    pins = load_pins()
+    pin = pins.get(sid) or next((v for k, v in pins.items() if k.startswith(sid)), None)
+    if not pin:
+        sys.exit(f"myclaude: no pin {sid} (see myclaude --pins)")
+    sid = next(k for k, v in pins.items() if v is pin)
+    profs = profiles()
+    pd = {n: d for n, d, _ in profs}
+    if pin["profile"] not in pd:
+        sys.exit(f"myclaude: pin '{pin.get('title')}' wants profile {pin['profile']}, which no longer exists")
+    sess = resolve_pin(sid, pin, profs)
+    if sess is None:
+        print(f"myclaude: pinned session {sid[:8]} not found; starting a new one in {pin['cwd']}", flush=True)
+    launch(sess, pin["profile"], pd[pin["profile"]], pin.get("model"), pin["cwd"])
+
+
+def cmd_resume_session(args, extra):
+    """--resume-session <id> [--profile NAME] [--model M]: resume without the picker."""
+    sid = args[args.index("--resume-session") + 1]
+    profs = profiles()
+    pd = {n: d for n, d, _ in profs}
+    ids = {f[:-6] for _, d, _ in profs for _, _, fs in os.walk(os.path.join(d, "projects"))
+           for f in fs if f.endswith(".jsonl") and f.startswith(sid)}
+    got = collect("", True, profs, only={sid} if sid in ids else ids) if ids else []
+    sess = got[0] if len(got) == 1 or (got and sid in ids) else None
+    if len(got) > 1 and sess is None:
+        sys.exit(f"myclaude: {sid} matches {len(got)} sessions; give more of the id")
+    if sess is None:
+        sys.exit(f"myclaude: no session {sid}")
+    pname = args[args.index("--profile") + 1] if "--profile" in args else sess["profile"]
+    if pname not in pd:
+        sys.exit(f"myclaude: no profile {pname}")
+    model = args[args.index("--model") + 1] if "--model" in args else None
+    launch(sess, pname, pd[pname], model, sess["cwd"], extra)
+
+
+SHELL_INIT = r'''# myclaude shell integration: a picked session in another folder moves this shell there
+# first, then starts. Add to ~/.bashrc or ~/.zshrc:  eval "$(myclaude --shell-init)"
+myclaude() {
+  local __mc_f __mc_rc __mc_d __mc_a
+  __mc_f=$(mktemp "${TMPDIR:-/tmp}/myclaude-handoff.XXXXXX") || { command myclaude "$@"; return; }
+  MYCLAUDE_HANDOFF="$__mc_f" command myclaude "$@"
+  __mc_rc=$?
+  if [ -s "$__mc_f" ]; then
+    { IFS= read -r __mc_d; IFS= read -r __mc_a; } < "$__mc_f"
+    rm -f "$__mc_f"
+    cd -- "$__mc_d" || return
+    eval "command myclaude $__mc_a"
+    __mc_rc=$?
+  else
+    rm -f "$__mc_f"
+  fi
+  return $__mc_rc
+}
+'''
+
+
+def handoff(sess, pname, extra):
+    """Hand the launch back to the shell function so the shell itself cds first. True if done."""
+    f = os.environ.get("MYCLAUDE_HANDOFF")
+    if not f or not os.path.isfile(f) or "\n" in sess["cwd"]:
+        return False
+    import shlex
+    a = ["--resume-session", sess["sid"], "--profile", pname] + (["--", *extra] if extra else [])
+    with open(f, "w") as fh:
+        fh.write(sess["cwd"] + "\n" + " ".join(shlex.quote(x) for x in a) + "\n")
+    print(f"myclaude: moving to {short_path(sess['cwd'])}")
+    return True
+
+
+def cmd_pins():
+    pins = load_pins()
+    if not pins:
+        print("no pinned sessions (in myclaude, highlight a session and press p)")
+        return
+    live = live_sessions(profiles())
+    for sid, p in sorted(pins.items(), key=lambda kv: kv[1].get("cwd", "")):
+        state = "open" if sid in live else ""
+        print(f"{'⟳' if p['enabled'] else '·'} {sid[:8]}  {p.get('title', ''):<32.32}  {p['cwd']}")
+        print(f"    {pin_summary(p)}  {state}")
+    print("" if os.path.exists(AUTOSTART) else "\nlogin entry missing: run myclaude --install-autostart")
+
+
+def wait_for_ptyxis():
+    # A first-instance `ptyxis` becomes the app and never returns, so it is started detached;
+    # wait until it owns its D-Bus name, then let its window open before sending --tab calls.
+    for _ in range(50):
+        r = os.popen("gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus "
+                     "--method org.freedesktop.DBus.NameHasOwner org.gnome.Ptyxis 2>/dev/null").read()
+        if "true" in r:
+            break
+        time.sleep(0.2)
+    time.sleep(1.5)
+
+
+def cmd_autostart(args):
+    import shlex, subprocess
+    dry = "--dry-run" in args
+    if "--delay" in args:
+        time.sleep(float(args[args.index("--delay") + 1]))
+    pins = load_pins()
+    profs = profiles()
+    live = live_sessions(profs)
+    me = os.path.realpath(__file__)
+    first = True
+    for sid, pin in pins.items():
+        if not pin.get("enabled"):
+            continue
+        sess = resolve_pin(sid, pin, profs)
+        if sess and sess["sid"] in live:
+            print(f"skip '{pin.get('title')}': already open (pid {live[sess['sid']][1]})")
+            continue
+        if not os.path.isdir(pin.get("cwd") or ""):
+            print(f"skip '{pin.get('title')}': no folder {pin.get('cwd')}", file=sys.stderr)
+            continue
+        inner = f"{shlex.quote(me)} --launch-pin {sid}; exec bash -i"
+        cmd = ["ptyxis", "--new-window" if first else "--tab", "-T", pin.get("title") or sid[:8],
+               "-d", pin["cwd"], "--", "bash", "-ic", inner]
+        if dry:
+            print(" ".join(shlex.quote(c) for c in cmd))
+        elif first:
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            wait_for_ptyxis()
+        else:
+            subprocess.run(cmd)
+            time.sleep(0.4)
+        first = False
+
+
+def cmd_install_autostart(on):
+    if not on:
+        if os.path.exists(AUTOSTART):
+            os.remove(AUTOSTART)
+        print("removed " + AUTOSTART)
+        return
+    os.makedirs(os.path.dirname(AUTOSTART), exist_ok=True)
+    me = os.path.realpath(__file__)
+    with open(AUTOSTART, "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=myclaude: restart pinned Claude sessions\n"
+                f"Exec={me} --autostart --delay 5\nX-GNOME-Autostart-enabled=true\n")
+    print("wrote " + AUTOSTART)
+
+
+# ---------------------------------------------------------------- sessions
+def encode(path):
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def live_sessions(profs):
+    """sessionId -> (profile, pid) for interactive Claude processes still running."""
+    live = {}
+    for name, d, _ in profs:
+        sd = os.path.join(d, "sessions")
+        if not os.path.isdir(sd):
+            continue
+        for f in os.listdir(sd):
+            if not f.endswith(".json"):
+                continue
+            try:
+                j = json.load(open(os.path.join(sd, f)))
+                pid = int(j.get("pid", 0))
+                os.kill(pid, 0)
+                if j.get("sessionId"):
+                    live[j["sessionId"]] = (name, pid, j.get("kind", ""))
+            except Exception:
+                continue
+    return live
+
+
+def text_of(msg):
+    c = (msg or {}).get("content")
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return " ".join(x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text")
+    return ""
+
+
+def clean(t):
+    t = re.sub(r"<(task-notification|system-reminder|local-command-\w+|command-\w+|openviking-context)\b.*?</\1>",
+               " ", t or "", flags=re.S)
+    t = re.sub(r"<[^>]+>", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def parse(path):
+    """Metadata of one transcript, or None if it is not an interactive session."""
+    try:
+        data = open(path, "rb").read()
+    except Exception:
+        return None
+    meta = {"title": "", "first": "", "last": "", "cwd": "", "branch": "", "entry": ""}
+
+    def user_prompt(line):
+        try:
+            d = json.loads(line)
+        except Exception:
+            return None, None
+        if d.get("type") != "user" or d.get("isMeta") or d.get("isSidechain"):
+            return None, None
+        txt = clean(text_of(d.get("message")))
+        if not txt or txt.startswith("[Request interrupted"):
+            return d, None
+        return d, txt
+
+    # first real prompt: scan from the top
+    for line in data.split(b"\n", 4000)[:4000]:
+        if b'"type":"user"' not in line:
+            continue
+        d, txt = user_prompt(line)
+        if d and not meta["entry"]:
+            meta["entry"] = d.get("entrypoint", "")
+        if txt:
+            meta["first"], meta["cwd"] = txt, d.get("cwd", "")
+            break
+    if meta["entry"].startswith("sdk") or not meta["first"]:
+        return None  # background/plugin calls and empty sessions
+    # title (a /rename wins over the generated one)
+    for key, field in ((b'"custom-title"', "customTitle"), (b'"ai-title"', "aiTitle")):
+        i = data.rfind(key)
+        if i >= 0:
+            s, e = data.rfind(b"\n", 0, i) + 1, data.find(b"\n", i)
+            try:
+                meta["title"] = json.loads(data[s:e if e >= 0 else None]).get(field, "")
+            except Exception:
+                pass
+            if meta["title"]:
+                break
+    # last prompt, branch, folder: scan back from the end
+    end = len(data)
+    while end > 0:
+        s = data.rfind(b"\n", 0, end - 1) + 1
+        line = data[s:end]
+        end = s - 1 if s > 0 else 0
+        if b'"type":"user"' not in line:
+            continue
+        d, txt = user_prompt(line)
+        if d:
+            meta["branch"] = meta["branch"] or d.get("gitBranch", "")
+            meta["cwd"] = d.get("cwd") or meta["cwd"]
+        if txt:
+            meta["last"] = txt
+            break
+    return meta
+
+
+def collect(cwd, all_folders, profs, only=None):
+    """Newest copy of each session -> dict, newest first. only: a set of session ids."""
+    copies = {}  # sid -> list of (mtime, profile, path, projdir)
+    for name, d, _ in profs:
+        pj = os.path.join(d, "projects")
+        if not os.path.isdir(pj):
+            continue
+        dirs = os.listdir(pj) if all_folders else [encode(cwd)]
+        for pd in dirs:
+            full = os.path.join(pj, pd)
+            if not os.path.isdir(full):
+                continue
+            for f in os.listdir(full):
+                if not f.endswith(".jsonl"):
+                    continue
+                p = os.path.join(full, f)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                if only is not None and f[:-6] not in only:
+                    continue
+                copies.setdefault(f[:-6], []).append((st.st_mtime, name, p, pd, st.st_size, st.st_ino))
+    rows = []
+    for sid, cs in copies.items():
+        cs.sort(reverse=True)
+        rows.append((cs[0][0], sid, cs))
+    rows.sort(reverse=True)
+    out = []
+    for mtime, sid, cs in rows:
+        if all_folders and only is None and len(out) >= ALL_LIMIT:
+            break
+        m = parse(cs[0][2])
+        if not m:
+            continue
+        m.update(sid=sid, mtime=mtime, profile=cs[0][1], path=cs[0][2], projdir=cs[0][3],
+                 size=cs[0][4], profiles=sorted({c[1] for c in cs}))
+        out.append(m)
+    return out
+
+
+# ---------------------------------------------------------------- linking
+def link_tree(src, dst):
+    """Hard-link every file under src into dst (missing files only)."""
+    if not os.path.isdir(src):
+        return
+    for root, _, files in os.walk(src):
+        rel = os.path.relpath(root, src)
+        tdir = os.path.normpath(os.path.join(dst, rel))
+        os.makedirs(tdir, exist_ok=True)
+        for f in files:
+            t = os.path.join(tdir, f)
+            if not os.path.exists(t):
+                try:
+                    os.link(os.path.join(root, f), t)
+                except OSError:
+                    pass
+
+
+def share_into(sess, target_dir, profs):
+    """Make sess resumable from the profile at target_dir."""
+    src_prof = dict((n, d) for n, d, _ in profs)[sess["profile"]]
+    src = sess["path"]
+    tdir = os.path.join(target_dir, "projects", sess["projdir"])
+    os.makedirs(tdir, exist_ok=True)
+    t = os.path.join(tdir, sess["sid"] + ".jsonl")
+    if os.path.exists(t):
+        if os.path.samefile(t, src):
+            pass
+        else:  # an older split copy: keep it aside, link the newest
+            os.rename(t, t + ".split-" + time.strftime("%Y%m%d-%H%M%S"))
+            os.link(src, t)
+    else:
+        os.link(src, t)
+    link_tree(os.path.join(os.path.dirname(src), sess["sid"]), os.path.join(tdir, sess["sid"]))
+    link_tree(os.path.join(src_prof, "file-history", sess["sid"]),
+              os.path.join(target_dir, "file-history", sess["sid"]))
+
+
+# ---------------------------------------------------------------- UI
+def short_path(path, width=0):
+    """~ for HOME; cut from the left to width, keeping the end of the path."""
+    p = (path or "").rstrip("/") or "/"
+    if p == HOME or p.startswith(HOME + "/"):
+        p = "~" + p[len(HOME):]
+    if width and len(p) > width:
+        p = "…" + p[-(width - 1):]
+    return p
+
+
+def ago(ts):
+    s = time.time() - ts
+    for n, u in ((86400 * 7, "w"), (86400, "d"), (3600, "h"), (60, "m")):
+        if s >= n:
+            return f"{int(s // n)}{u} ago"
+    return "now"
+
+
+def edit_line(scr, y, prompt, value):
+    """A one-line text field at row y; Enter keeps it, Esc cancels."""
+    curses.curs_set(1)
+    buf = list(value)
+    while True:
+        h, w = scr.getmaxyx()
+        scr.move(y, 0); scr.clrtoeol()
+        scr.addnstr(y, 0, prompt + "".join(buf), w - 1)
+        scr.refresh()
+        k = scr.get_wch()
+        if k in ("\n", "\r", curses.KEY_ENTER):
+            break
+        if k == "\x1b":
+            buf = list(value); break
+        if k in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+            buf = buf[:-1]
+        elif isinstance(k, str) and k.isprintable():
+            buf.append(k)
+    curses.curs_set(0)
+    return "".join(buf).strip() or value
+
+
+def run_ui(scr, cwd, all_folders):
+    curses.curs_set(0)
+    curses.use_default_colors()
+    for i, c in enumerate((curses.COLOR_CYAN, curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED), 1):
+        curses.init_pair(i, c, -1)
+    CY, GR, YE, RE = (curses.color_pair(i) for i in range(1, 5))
+    st = load_state()
+    profs = profiles()
+    pins = load_pins()
+    stage, sel, chosen = "sessions", 0, None
+    sessions, live = None, {}
+    pinned_only = False
+    form, fsel, msg = None, 0, ""  # the pin being edited, its highlighted row, a status line
+
+    def put(y, x, s, attr=0):
+        h, w = scr.getmaxyx()
+        if 0 <= y < h and x < w:
+            try:
+                scr.addnstr(y, x, s, max(0, w - x - 1), attr)
+            except curses.error:
+                pass
+
+    while True:
+        if sessions is None:
+            scr.erase(); put(0, 0, "reading sessions…"); scr.refresh()
+            if pinned_only:
+                sessions = collect(cwd, True, profs, only=set(pins))
+            else:
+                sessions = collect(cwd, all_folders, profs)
+            live = live_sessions(profs)
+        h, w = scr.getmaxyx()
+        scr.erase()
+        where = ("pinned sessions" if pinned_only else
+                 "all folders (recent)" if all_folders else cwd)
+        put(0, 0, "myclaude", curses.A_BOLD | CY); put(0, 9, "· " + where, curses.A_DIM)
+
+        if stage == "sessions":
+            items = [None] + sessions
+            sel = max(0, min(sel, len(items) - 1))
+            put(1, 0, "Pick a session  (Enter choose · p pin · P %s · a %s · r refresh · q quit)"
+                % ("all sessions" if pinned_only else "pinned only",
+                   "this folder" if all_folders else "all folders"), curses.A_DIM)
+            detail_h = 8
+            list_h = max(3, h - 4 - detail_h)
+            show_folder = all_folders or pinned_only
+            fw = max(12, min(32, w // 4)) if show_folder else 0
+            put(2, 0, f"   {'updated':>8}  {'pid':<10} {'profile':<14} {'session':<8}  "
+                + (f"{'folder':<{fw}}  " if show_folder else "") + "title", curses.A_DIM)
+            top = max(0, sel - list_h + 1)
+            for i, it in enumerate(items[top:top + list_h]):
+                y, idx = 3 + i, top + i
+                a = curses.A_REVERSE if idx == sel else 0
+                if it is None:
+                    put(y, 0, "   ＋ New session".ljust(w - 1), a | GR | curses.A_BOLD)
+                    continue
+                run = live.get(it["sid"])
+                mark = "●" if run else " "
+                title = it["title"] or it["first"]
+                folder = f"{short_path(it['cwd'], fw):<{fw}}  " if show_folder else ""
+                pin = pins.get(it["sid"])
+                pmark = ("⟳" if pin["enabled"] else "·") if pin else " "
+                pid = (str(run[1]) + (" bg" if run[2] == "bg" else "")) if run else ""
+                line = f"{mark}{pmark} {ago(it['mtime']):>8}  {pid:<10} {it['profile'][:14]:<14} {it['sid'][:8]}  {folder}{title}"
+                put(y, 0, line.ljust(w - 1), a | (YE if run else 0))
+            # details of the highlighted session
+            y0 = h - detail_h
+            put(y0, 0, "─" * (w - 1), curses.A_DIM)
+            it = items[sel]
+            if it is None:
+                put(y0 + 1, 0, "Start a fresh conversation in " + cwd)
+                if sessions:
+                    put(y0 + 2, 0, f"{len(sessions)} earlier session(s) here; the latest: "
+                        + (sessions[0]["title"] or sessions[0]["first"]), curses.A_DIM)
+                else:
+                    put(y0 + 2, 0, ("No pinned sessions yet: highlight a session and press p." if pinned_only else
+                                    "No earlier sessions in this folder. Press a to see all folders."), curses.A_DIM)
+                put(y0 + 4, 0, f"{sum(1 for p in pins.values() if p['enabled'])} session(s) auto-restart at login"
+                    + ("" if os.path.exists(AUTOSTART) else "  (login entry missing: run myclaude --install-autostart)"),
+                    curses.A_DIM)
+            else:
+                run = live.get(it["sid"])
+                here = os.path.realpath(it["cwd"] or cwd) == os.path.realpath(cwd)
+                put(y0 + 1, 0, it["title"] or "(untitled)", curses.A_BOLD)
+                ftxt = "folder: " + short_path(it["cwd"]) + ("" if here else "   (Enter moves there first)")
+                put(y0 + 1, min(w // 2, len(it["title"] or "(untitled)") + 4), ftxt, CY | curses.A_BOLD)
+                put(y0 + 2, 0, f"first: {it['first']}")
+                put(y0 + 3, 0, f"last:  {it['last']}")
+                put(y0 + 4, 0, f"{short_path(it['cwd'])}  ·  branch {it['branch'] or '-'}  ·  "
+                    f"{it['size'] // 1024} KB  ·  ran in: {', '.join(it['profiles'])}", curses.A_DIM)
+                pin = pins.get(it["sid"])
+                if pin:
+                    put(y0 + 6, 0, "⟳ " + pin_summary(pin), GR if pin["enabled"] else curses.A_DIM)
+                if run:
+                    put(y0 + 5, 0, f"● open right now in profile {run[0]} (pid {run[1]}{', background session' if run[2] == 'bg' else ''}). "
+                        "Resuming it twice makes two branches of one conversation.", YE)
+                else:
+                    put(y0 + 5, 0, it["sid"], curses.A_DIM)
+            if msg:
+                put(y0 + 7, 0, msg, GR)
+        elif stage == "pin":
+            rows = pin_rows(form, profs)
+            fsel = max(0, min(fsel, len(rows) - 1))
+            put(1, 0, ("Pin: " + (chosen["title"] or chosen["first"]))[: w - 1], curses.A_BOLD)
+            put(2, 0, chosen["cwd"] + "  ·  " + chosen["sid"], curses.A_DIM)
+            put(3, 0, "(↑/↓ field · ←/→ or Space change · Enter on title edits · s save · x remove pin · Esc cancel)",
+                curses.A_DIM)
+            for i, (label, val) in enumerate(rows):
+                a = curses.A_REVERSE if i == fsel else 0
+                put(5 + i, 2, f"{label:<26} {val}".ljust(w - 3), a)
+            put(6 + len(rows), 2, "After a reboot, myclaude opens a terminal tab for this pin and resumes it", curses.A_DIM)
+            put(7 + len(rows), 2, "with the profile and model above. A pin whose session is already open is skipped.",
+                curses.A_DIM)
+        else:  # profile stage
+            sel = max(0, min(sel, len(profs) - 1))
+            what = "new session" if chosen is None else "resume: " + (chosen["title"] or chosen["first"])
+            put(1, 0, f"Pick a profile for the {what}"[: w - 1], curses.A_BOLD)
+            put(3, 0, "in folder " + short_path(chosen["cwd"] if chosen and chosen["cwd"] else cwd), CY)
+            put(2, 0, "(Enter start · Esc back · q quit)", curses.A_DIM)
+            for i, (n, d, kind) in enumerate(profs):
+                a = curses.A_REVERSE if i == sel else 0
+                notes = []
+                if chosen and n in chosen["profiles"]:
+                    notes.append("ran this session")
+                if n == st.get("last_profile"):
+                    notes.append("last used")
+                bad = "no key" in kind or "not logged" in kind
+                line = f"  {n:<16} {kind:<26} {' · '.join(notes)}"
+                put(5 + i, 0, line.ljust(w - 1), a | (RE if bad else 0))
+            put(6 + len(profs), 0, "API-key profiles read their key from <profile>/api-key.", curses.A_DIM)
+
+        scr.refresh()
+        k = scr.getch()
+        msg = ""
+        if stage == "pin":
+            rows = pin_rows(form, profs)
+            if k in (27, ord("q")):
+                stage, sel = "sessions", sel_before
+            elif k in (curses.KEY_UP, ord("k")):
+                fsel -= 1
+            elif k in (curses.KEY_DOWN, ord("j")):
+                fsel += 1
+            elif k in (curses.KEY_LEFT, curses.KEY_RIGHT, ord(" "), ord("h"), ord("l"), 10, 13, curses.KEY_ENTER):
+                step = -1 if k in (curses.KEY_LEFT, ord("h")) else 1
+                field = PIN_FIELDS[max(0, min(fsel, len(rows) - 1))]
+                if field == "title":
+                    if k in (10, 13, curses.KEY_ENTER):
+                        form["title"] = edit_line(scr, 5 + fsel, "  Tab title: ", form["title"])
+                else:
+                    cycle_field(form, field, step, profs)
+            elif k == ord("s"):
+                pins[chosen["sid"]] = form
+                save_pins(pins)
+                stage, sel = "sessions", sel_before
+                msg = "pinned: " + pin_summary(form)
+            elif k == ord("x"):
+                if pins.pop(chosen["sid"], None) is not None:
+                    save_pins(pins)
+                    msg = "pin removed"
+                stage, sel = "sessions", sel_before
+                if pinned_only:
+                    sessions = None
+            continue
+        if k in (ord("q"),):
+            return None
+        if k in (curses.KEY_UP, ord("k")):
+            sel -= 1
+        elif k in (curses.KEY_DOWN, ord("j")):
+            sel += 1
+        elif k == curses.KEY_PPAGE:
+            sel -= 10
+        elif k == curses.KEY_NPAGE:
+            sel += 10
+        elif k == curses.KEY_HOME:
+            sel = 0
+        elif stage == "sessions" and k == ord("a"):
+            all_folders, sessions, sel = not all_folders, None, 0
+        elif stage == "sessions" and k == ord("r"):
+            sessions, profs, pins = None, profiles(), load_pins()
+        elif stage == "sessions" and k == ord("P"):
+            pinned_only, sessions, sel = not pinned_only, None, 0
+        elif stage == "sessions" and k == ord("p"):
+            it = ([None] + sessions)[sel]
+            if it is None:
+                msg = "highlight a session to pin (a new session has nothing to resume yet)"
+            else:
+                chosen, sel_before, fsel = it, sel, 0
+                form = dict(pins.get(it["sid"]) or new_pin(it, st))
+                form["cwd"] = it["cwd"] or form.get("cwd", "")
+                stage = "pin"
+        elif stage == "sessions" and k == 27:
+            return None
+        elif stage == "profiles" and k in (27, curses.KEY_BACKSPACE, 127, curses.KEY_LEFT):
+            stage, sel = "sessions", 0
+        elif k in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT):
+            if stage == "sessions":
+                chosen = ([None] + sessions)[sel]
+                stage = "profiles"
+                names = [p[0] for p in profs]
+                pref = (st.get("last_profile") if chosen is None else chosen["profile"])
+                sel = names.index(pref) if pref in names else 0
+            else:
+                return chosen, profs[sel]
+
+
+def main():
+    args = sys.argv[1:]
+    extra = []
+    if "--" in args:
+        i = args.index("--")
+        args, extra = args[:i], args[i + 1:]
+    if any(a in ("-h", "--help") for a in args):
+        print(__doc__)
+        return
+    if "--pins" in args:
+        return cmd_pins()
+    if "--autostart" in args:
+        return cmd_autostart(args)
+    if "--launch-pin" in args:
+        return cmd_launch_pin(args[args.index("--launch-pin") + 1])
+    if "--shell-init" in args:
+        print(SHELL_INIT, end="")
+        return
+    if "--resume-session" in args:
+        return cmd_resume_session(args, extra)
+    if "--install-autostart" in args or "--uninstall-autostart" in args:
+        return cmd_install_autostart("--install-autostart" in args)
+    cwd = os.getcwd()
+    os.environ.setdefault("ESCDELAY", "25")  # Esc reacts at once
+    res = curses.wrapper(run_ui, cwd, "--all" in args)
+    if not res:
+        return
+    sess, (pname, pdir, kind) = res
+    st = load_state()
+    st["last_profile"] = pname
+    save_state(st)
+
+    if sess and sess["cwd"] and os.path.isdir(sess["cwd"]) and \
+            os.path.realpath(sess["cwd"]) != os.path.realpath(cwd):
+        if handoff(sess, pname, extra):
+            return
+        print(f"myclaude: the session belongs to {short_path(sess['cwd'])}; claude runs there, but this shell"
+              " stays here. To move the shell too: eval \"$(myclaude --shell-init)\" in ~/.bashrc")
+    launch(sess, pname, pdir, None, cwd, extra)
+
+
+if __name__ == "__main__":
+    main()
