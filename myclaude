@@ -11,6 +11,11 @@ Usage:  myclaude [--all] [-- <extra claude args>]
                                             open every auto-restart pin as a Ptyxis tab
                                             (what runs at login)
         myclaude --launch-pin <session-id>  start one pin (what each tab runs)
+        myclaude --live [--remote] [--json]  sessions running now: here (and on the other machines)
+        myclaude --attach [host:]<session> [--watch]
+                                            mirror a running session in this terminal
+                                            (Ctrl+\\ twice detaches)
+        myclaude --hosts                    the machines --remote and R look on
         myclaude --install-autostart | --uninstall-autostart
                                             add/remove the login entry
                                             (~/.config/autostart/myclaude-pins.desktop)
@@ -38,7 +43,17 @@ session or the newest session of its folder (survives /clear). At login `myclaud
 --autostart` opens one terminal tab per enabled pin; a pin whose session is already open
 is skipped. Pins live in ~/.claude-profiles/myclaude-pins.json.
 
-Keys: ↑/↓ or j/k move · Enter choose · p pin · P pinned only · a all folders · r refresh ·
+Live sessions (mirroring): every claude myclaude starts runs under a small holder that
+passes it through to your terminal unchanged and lets other terminals of yours attach — on
+this machine, or from another machine over ssh. All attached terminals show the same screen
+and can type. A text UI has one size at a time: the terminal that typed last sets it, and
+claude redraws for it. --watch attaches read-only: it never types and never resizes.
+R in the picker lists the live sessions here and on your other machines (online Linux peers
+of `tailscale status`, or the hosts in ~/.claude-profiles/myclaude-hosts.conf, one ssh
+target per line), asked over ssh. Sessions started before this, or with plain `claude`,
+cannot be attached. MYCLAUDE_HOLD=0 turns the holder off.
+
+Keys: ↑/↓ or j/k move · Enter choose · p pin · P pinned only · a all folders · R live · r refresh ·
       Esc/Backspace back · q quit
 """
 import curses, json, os, re, sys, time
@@ -171,7 +186,10 @@ def launch(sess, pname, pdir, model=None, cwd=None, extra=()):
     if cwd and os.path.isdir(cwd):
         os.chdir(cwd)
     sys.stdout.flush()  # exec drops anything still buffered
-    os.execvpe("claude", cmd + list(extra), env)
+    import myclaude_live  # claude runs held: other terminals can attach (myclaude --live)
+    myclaude_live.host(cmd + list(extra), env, {
+        "sid": sess["sid"] if sess else "", "cwd": os.getcwd(), "profile": pname, "model": model or "",
+        "title": (sess["title"] or sess["first"][:80]) if sess else "", "started": time.time()})
 
 
 def resolve_pin(sid, pin, profs):
@@ -251,6 +269,86 @@ def handoff(sess, pname, extra):
         fh.write(sess["cwd"] + "\n" + " ".join(shlex.quote(x) for x in a) + "\n")
     print(f"myclaude: moving to {short_path(sess['cwd'])}")
     return True
+
+
+def live_rows(profs):
+    """Every interactive Claude session running here: held ones can be attached."""
+    import myclaude_live
+    live = live_sessions(profs)
+    by_child = {v[1]: k for k, v in live.items()}
+    rows, seen = [], set()
+    for m in myclaude_live.held():
+        sid = by_child.get(m.get("child")) or m.get("sid", "")
+        seen.add(sid)
+        rows.append({"sid": sid, "pid": m["pid"], "mirror": True, "profile": m.get("profile", ""),
+                     "cwd": m.get("cwd", ""), "title": m.get("title", ""), "cols": m.get("cols"),
+                     "rows": m.get("rows"), "driver": m.get("driver", ""), "viewers": m.get("viewers", [])})
+    for sid, (name, pid, kind) in live.items():
+        if sid not in seen and kind != "bg":
+            rows.append({"sid": sid, "pid": pid, "mirror": False, "profile": name, "cwd": "", "title": "",
+                         "cols": None, "rows": None, "driver": "", "viewers": []})
+    want = {r["sid"] for r in rows if r["sid"] and (not r["title"] or not r["cwd"])}
+    for sess in (collect("", True, profs, only=want) if want else []):
+        for r in rows:
+            if r["sid"] == sess["sid"]:
+                r["title"] = sess["title"] or sess["first"][:80]  # the newest title wins
+                r["cwd"] = r["cwd"] or sess["cwd"]
+    return rows
+
+
+def live_view(scr, put, profs):
+    """[(machine, row)] for the R view: this machine first, then the others over ssh."""
+    import myclaude_live, socket
+    hs = myclaude_live.hosts()
+    scr.erase()
+    put(0, 0, f"asking {len(hs)} other machine(s) for their live sessions…" if hs else "reading live sessions…")
+    scr.refresh()
+    me = socket.gethostname()
+    out = [(me + " (here)", dict(r, host="")) for r in live_rows(profs)]
+    for h, res in sorted(myclaude_live.remote_live(hs).items()):
+        if isinstance(res, dict):
+            out.append((h, res))
+        else:
+            out += [(h, dict(r, host=h)) for r in res]
+    return out
+
+
+def cmd_live(args):
+    """--live [--json] [--remote]: the sessions running here (and on other machines)."""
+    import myclaude_live, socket
+    rows = live_rows(profiles())
+    if "--json" in args:
+        print(json.dumps(rows))
+        return
+    groups = [(socket.gethostname() + " (here)", "", rows)]
+    if "--remote" in args:
+        for h, res in sorted(myclaude_live.remote_live(myclaude_live.hosts()).items()):
+            groups.append((h, h, res))
+    for name, h, rs in groups:
+        print(name)
+        if isinstance(rs, dict):
+            print("   unreachable: " + rs.get("error", "?"))
+            continue
+        if not rs:
+            print("   no live sessions")
+        for r in rs:
+            size = f"{r['cols']}x{r['rows']}" if r["mirror"] else "not mirrorable (started before myclaude live)"
+            tgt = (h + ":" if h else "") + r["sid"][:8]
+            print(f"   {tgt:<28} {r['profile'][:14]:<14} {size:<12} {short_path(r['cwd'], 30):<30}  {r['title']}")
+
+
+def cmd_attach(args):
+    """--attach [host:]<session id | holder pid> [--watch]"""
+    import myclaude_live
+    ident = args[args.index("--attach") + 1]
+    watch = "--watch" in args
+    if ":" in ident:
+        host, ident = ident.split(":", 1)
+        return myclaude_live.attach_remote(host, ident, watch)
+    who = args[args.index("--who") + 1] if "--who" in args else None
+    by_child = {v[1]: k for k, v in live_sessions(profiles()).items()}
+    m = myclaude_live.find_holder(ident, by_child)
+    sys.exit(myclaude_live.attach(m["sock"], watch, who))
 
 
 def cmd_pins():
@@ -563,6 +661,7 @@ def run_ui(scr, cwd, all_folders):
     sessions, live = None, {}
     pinned_only = False
     form, fsel, msg = None, 0, ""  # the pin being edited, its highlighted row, a status line
+    lives = None  # the R view: [(host, row)] of live sessions here and on other machines
 
     def put(y, x, s, attr=0):
         h, w = scr.getmaxyx()
@@ -582,14 +681,15 @@ def run_ui(scr, cwd, all_folders):
             live = live_sessions(profs)
         h, w = scr.getmaxyx()
         scr.erase()
-        where = ("pinned sessions" if pinned_only else
+        where = ("live sessions, this machine and the others" if stage == "live" else
+                 "pinned sessions" if pinned_only else
                  "all folders (recent)" if all_folders else cwd)
         put(0, 0, "myclaude", curses.A_BOLD | CY); put(0, 9, "· " + where, curses.A_DIM)
 
         if stage == "sessions":
             items = [None] + sessions
             sel = max(0, min(sel, len(items) - 1))
-            put(1, 0, "Pick a session  (Enter choose · p pin · P %s · a %s · r refresh · q quit)"
+            put(1, 0, "Pick a session  (Enter choose · p pin · P %s · a %s · R live on all machines · r refresh · q quit)"
                 % ("all sessions" if pinned_only else "pinned only",
                    "this folder" if all_folders else "all folders"), curses.A_DIM)
             detail_h = 8
@@ -649,6 +749,42 @@ def run_ui(scr, cwd, all_folders):
                     put(y0 + 5, 0, it["sid"], curses.A_DIM)
             if msg:
                 put(y0 + 7, 0, msg, GR)
+        elif stage == "live":
+            if lives is None:
+                lives = live_view(scr, put, profs)
+                h, w = scr.getmaxyx()
+                scr.erase()
+                put(0, 0, "myclaude", curses.A_BOLD | CY); put(0, 9, "· " + where, curses.A_DIM)
+            put(1, 0, "Attach to a running session  (Enter attach · w watch only · r refresh · Esc back · q quit)", curses.A_DIM)
+            put(2, 0, f"   {'machine':<26} {'session':<8}  {'profile':<14} {'size':<9} {'folder':<28}  title", curses.A_DIM)
+            sel = max(0, min(sel, len(lives) - 1))
+            top = max(0, sel - (h - 7) + 1)
+            for i, (hn, r) in enumerate(lives[top:top + h - 7]):
+                idx = top + i
+                a = curses.A_REVERSE if idx == sel else 0
+                if "error" in r:
+                    put(3 + i, 0, f"   {hn[:26]:<26} unreachable: {r['error']}".ljust(w - 1), a | curses.A_DIM)
+                    continue
+                size = f"{r['cols']}x{r['rows']}" if r["mirror"] else "-"
+                line = (f"{'●' if r['mirror'] else ' '}  {hn[:26]:<26} {r['sid'][:8]:<8}  {r['profile'][:14]:<14} "
+                        f"{size:<9} {short_path(r['cwd'], 28):<28}  {r['title']}")
+                put(3 + i, 0, line.ljust(w - 1), a | (YE if r["mirror"] else curses.A_DIM))
+            if lives:
+                hn, r = lives[sel]
+                y0 = h - 3
+                put(y0 - 1, 0, "─" * (w - 1), curses.A_DIM)
+                if "error" in r:
+                    put(y0, 0, "This machine did not answer over ssh (no key, offline, or myclaude not installed there).")
+                elif not r["mirror"]:
+                    put(y0, 0, "Started before myclaude live (or without myclaude): it cannot be attached. "
+                        "Restart it through myclaude once.", curses.A_DIM)
+                else:
+                    put(y0, 0, f"size set by {r['driver'] or '?'}" + (f" · watching: {', '.join(r['viewers'])}" if r["viewers"] else "")
+                        + " · attaching makes it your size; detach with Ctrl+\\ twice", CY)
+            else:
+                put(3, 3, "No live sessions found.", curses.A_DIM)
+            if msg:
+                put(h - 1, 0, msg, GR)
         elif stage == "pin":
             rows = pin_rows(form, profs)
             fsel = max(0, min(fsel, len(rows) - 1))
@@ -712,6 +848,24 @@ def run_ui(scr, cwd, all_folders):
                 if pinned_only:
                     sessions = None
             continue
+        if stage == "live":
+            if k == ord("q"):
+                return None
+            if k in (27, curses.KEY_BACKSPACE, 127, curses.KEY_LEFT, ord("R")):
+                stage, sel = "sessions", 0
+            elif k in (curses.KEY_UP, ord("k")):
+                sel -= 1
+            elif k in (curses.KEY_DOWN, ord("j")):
+                sel += 1
+            elif k == ord("r"):
+                lives = None
+            elif k in (10, 13, curses.KEY_ENTER, ord("w")) and lives:
+                hn, r = lives[max(0, min(sel, len(lives) - 1))]
+                if "error" in r or not r["mirror"]:
+                    msg = "this one cannot be attached (see below)"
+                else:
+                    return ("attach", r.get("host", ""), r["sid"] or str(r["pid"]), k == ord("w"))
+            continue
         if k in (ord("q"),):
             return None
         if k in (curses.KEY_UP, ord("k")):
@@ -728,6 +882,8 @@ def run_ui(scr, cwd, all_folders):
             all_folders, sessions, sel = not all_folders, None, 0
         elif stage == "sessions" and k == ord("r"):
             sessions, profs, pins = None, profiles(), load_pins()
+        elif stage == "sessions" and k == ord("R"):
+            stage, sel, lives = "live", 0, None
         elif stage == "sessions" and k == ord("P"):
             pinned_only, sessions, sel = not pinned_only, None, 0
         elif stage == "sessions" and k == ord("p"):
@@ -774,6 +930,14 @@ def main():
         return
     if "--resume-session" in args:
         return cmd_resume_session(args, extra)
+    if "--live" in args:
+        return cmd_live(args)
+    if "--attach" in args:
+        return cmd_attach(args)
+    if "--hosts" in args:
+        import myclaude_live
+        print("\n".join(myclaude_live.hosts()))
+        return
     if "--install-autostart" in args or "--uninstall-autostart" in args:
         return cmd_install_autostart("--install-autostart" in args)
     cwd = os.getcwd()
@@ -781,6 +945,12 @@ def main():
     res = curses.wrapper(run_ui, cwd, "--all" in args)
     if not res:
         return
+    if res[0] == "attach":
+        import myclaude_live
+        _, host, ident, watch = res
+        if host:
+            return myclaude_live.attach_remote(host, ident, watch)
+        return cmd_attach(["--attach", ident] + (["--watch"] if watch else []))
     sess, (pname, pdir, kind) = res
     st = load_state()
     st["last_profile"] = pname

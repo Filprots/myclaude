@@ -39,6 +39,7 @@ last:  ok, now pin the seed and rerun it 50 times
 - [All folders, and moving your shell there](#all-folders-and-moving-your-shell-there)
 - [Shared sessions: any profile can resume any session](#shared-sessions-any-profile-can-resume-any-session)
 - [Pins: sessions that restart after a reboot](#pins-sessions-that-restart-after-a-reboot)
+- [Live sessions: mirror a running session from another terminal or machine](#live-sessions-mirror-a-running-session-from-another-terminal-or-machine)
 - [Command-line reference](#command-line-reference)
 - [Files myclaude reads and writes](#files-myclaude-reads-and-writes)
 - [Environment variables](#environment-variables)
@@ -82,10 +83,14 @@ works, but:
 - **Pins.** Press `p` to pin a session: it reopens in its own terminal tab after every
   login, with the profile and model you chose, either exactly that session or the newest
   session of its folder (so `/clear` does not leave the pin behind).
+- **Live sessions (mirroring).** Every claude that `myclaude` starts can be attached from
+  another terminal: on the same machine, or from another of your machines over ssh. All
+  attached terminals show the same screen and can type; the size follows the terminal that
+  typed last. Press `R` to see the live sessions on all your machines.
 - **Profile overview.** Each profile is shown as a claude.ai login or an API-key profile,
   and marked when it is not logged in or has no key yet.
-- **No dependencies.** One file, the Python 3 standard library (`curses`), nothing to
-  install with pip.
+- **No dependencies.** Two files (`myclaude` and `myclaude_live.py`, kept side by side), the
+  Python 3 standard library, nothing to install with pip.
 
 ## Requirements
 
@@ -96,6 +101,10 @@ works, but:
   [**Ptyxis**](https://gitlab.gnome.org/chergert/ptyxis) terminal (the default terminal
   in recent Ubuntu and Fedora), and a desktop that honours
   `~/.config/autostart/*.desktop` entries. Everything else works without them.
+- For live sessions on other machines: `ssh` from each machine to the others with a key
+  (no password prompt), as the user who runs the sessions there, and `myclaude` installed
+  there too. Machines are found with [Tailscale](https://tailscale.com) (`tailscale status`)
+  or listed by hand. Live sessions on the same machine need nothing extra.
 
 ## Install
 
@@ -197,6 +206,10 @@ used last) is preselected. Enter starts `claude`, or `claude --resume <id>`, wit
 | `P` | sessions | toggle pinned sessions only (from every folder) |
 | `p` | sessions | open the pin form for the highlighted session |
 | `r` | sessions | re-read sessions, profiles and pins |
+| `R` | sessions | live sessions on this machine and your other machines |
+| `Enter` / `w` | live | attach (interactive) / watch only |
+| `r` | live | ask the machines again |
+| `Esc` `Backspace` `←` `R` | live | back to sessions |
 | `Esc` `Backspace` `←` | profiles | back to sessions |
 | `Esc` / `q` | sessions | quit without starting anything |
 
@@ -283,6 +296,88 @@ If a pinned session was deleted, its tab starts a new session in the pin's folde
 `myclaude --pins` lists the pins in the shell; `myclaude --autostart --dry-run` prints the
 terminal commands it would run, without running them.
 
+## Live sessions: mirror a running session from another terminal or machine
+
+You started a long task in a terminal on one computer and walked over to another. With
+myclaude you open the same session there, live: the same screen, and you can type into it.
+
+```sh
+myclaude            # then press R, pick the session, Enter
+# or directly:
+myclaude --live --remote                 # what runs here and on the other machines
+myclaude --attach workbox:fb2fdb61       # attach to a session on the machine "workbox"
+myclaude --attach fb2fdb61 --watch       # a session on this machine, view only
+```
+
+Detach with **`Ctrl+\` twice**: the session goes on where it runs. When the session ends,
+every attached terminal is told and returns to its shell.
+
+### How it works
+
+A terminal program cannot be taken over once it runs in some terminal window: only that
+window can show it. So `myclaude` no longer replaces itself with `claude`. It starts claude
+under a small **holder**: claude runs on the holder's own pseudo-terminal, and the holder
+passes everything through to the terminal you started it in. Nothing changes there: same
+keys, colours, mouse, clipboard. The holder also listens on a unix socket,
+`~/.claude-profiles/live/<pid>.sock`, readable and writable only by you. `myclaude --attach`
+connects a terminal to that socket. For another machine, it runs `ssh -t <machine>
+myclaude --attach <id>`: ssh logs in and encrypts, and no network port is opened.
+
+### The size of the screen
+
+A text UI like Claude Code is drawn for one terminal size at a time; it cannot show 120
+columns in one window and 80 in another. So the session has one size, and the rule is:
+**the terminal that typed last decides it.**
+
+- When you attach, the session takes your size, and claude redraws for it. Your own
+  window looks right at once.
+- When someone types in the original terminal again, the size goes back to that one.
+  Each terminal that is not the "driver" shows the screen drawn for the other size until it
+  types.
+- When the driving terminal resizes its window, claude follows.
+- When the driver detaches, the size goes back to the terminal where the session started.
+- `--watch` (or `w` in the live list) attaches **view only**: it never types and never
+  changes the size. Its window title says which size the session has and who set it, and
+  warns when your window is smaller than that (make it bigger to see everything).
+
+Answers a terminal sends by itself (to claude's questions about the terminal, focus in or
+out) are not "typing": only the original terminal answers claude, and they never move the
+size.
+
+### Finding your machines
+
+`R` and `--live --remote` ask every machine at once, over ssh with a 4-second timeout
+(`ssh <machine> myclaude --live --json`). The machines are:
+
+- the lines of `~/.claude-profiles/myclaude-hosts.conf` if that file exists: one ssh target
+  per line (`workbox`, `me@10.0.0.7`, an alias from `~/.ssh/config`), `#` comments allowed;
+- otherwise, the online Linux machines in `tailscale status`.
+
+A machine that does not answer is listed as unreachable with ssh's reason. ssh must log in
+without a prompt (a key, `BatchMode`), as the user who runs the sessions there. On the
+remote side `myclaude` is looked up on `PATH`, then in `~/.local/bin`.
+
+### Ctrl+Z
+
+Claude's own suspend cannot work under a holder (it would have no shell to return to), so
+the holder does it: `Ctrl+Z` in the original terminal stops claude and the holder together
+and gives you your shell; `fg` brings both back and redraws. An attached terminal cannot
+suspend the session.
+
+### Limits
+
+- Only sessions started by this version of `myclaude` can be attached. A session started
+  earlier, or with plain `claude`, is listed as "not mirrorable"; restart it through
+  myclaude once.
+- A terminal that attaches later sees the screen as claude draws it now. Claude redraws
+  the conversation on a size change, but what scrolled out of claude's own view before you
+  attached is in its history (`Ctrl+O`, the transcript), not in your scrollback.
+- A view-only window smaller than the session shows it wrapped. Make the window bigger, or
+  attach interactively so the session takes your size.
+- Closing the original terminal ends the session, as it always did; attached terminals
+  are told.
+- `MYCLAUDE_HOLD=0` starts claude without a holder (the old `exec`).
+
 ## Command-line reference
 
 | Command | What it does |
@@ -297,6 +392,9 @@ terminal commands it would run, without running them.
 | `myclaude --autostart [--delay N] [--dry-run]` | open every enabled pin as a Ptyxis tab, after waiting `N` seconds |
 | `myclaude --install-autostart` | write `~/.config/autostart/myclaude-pins.desktop` (runs `--autostart --delay 5` at login) |
 | `myclaude --uninstall-autostart` | remove it |
+| `myclaude --live [--remote] [--json]` | the sessions running now on this machine (and, with `--remote`, on your other machines); `--json` is what `R` asks the other machines for |
+| `myclaude --attach [machine:]<id> [--watch]` | attach this terminal to a live session; `<id>` is a session id (a unique prefix is enough) or a holder pid; `Ctrl+\` twice detaches |
+| `myclaude --hosts` | the machines `R` and `--remote` ask |
 | `myclaude --help` | short help |
 
 ## Files myclaude reads and writes
@@ -309,8 +407,11 @@ terminal commands it would run, without running them.
 | `~/.claude-profiles/myclaude-pins.json` | read / write | your pins |
 | `~/.config/autostart/myclaude-pins.desktop` | write | the login entry (only with `--install-autostart`) |
 | `$TMPDIR/myclaude-handoff.*` | write / delete | the shell function's one-time hand-off file |
+| `~/.claude-profiles/live/<pid>.sock`, `<pid>.json` | write / delete | a running holder's socket (mode 600, folder 700) and its description: session, folder, profile, size, who drives, who watches |
+| `~/.claude-profiles/myclaude-hosts.conf` | read | optional list of machines for `R` and `--remote` |
 
-`myclaude` never sends anything over the network.
+`myclaude` sends nothing over the network itself. Only `R`, `--live --remote` and
+`--attach machine:…` run `ssh` (and `tailscale status` to find machines).
 
 `myclaude-pins.json` looks like this:
 
@@ -329,6 +430,8 @@ terminal commands it would run, without running them.
 | `CLAUDE_PROFILES_DIR` | the parent folder of the profiles (default `~/.claude-profiles`) |
 | `CLAUDE_CONFIG_DIR` | set by `myclaude` for the claude it starts (removed for `default`) |
 | `MYCLAUDE_HANDOFF` | set by the shell function; not for direct use |
+| `MYCLAUDE_HOLD` | `0` starts claude without a holder (it cannot be attached then) |
+| `MYCLAUDE_HOLDER` | set by the holder for the claude it runs (its pid) |
 | `ESCDELAY` | set to 25 ms if unset, so `Esc` reacts at once |
 
 ## How it works inside
@@ -342,16 +445,22 @@ terminal commands it would run, without running them.
   copy decides the row, and `ran in:` lists all of them.
 - **Running sessions** come from each profile's `sessions/*.json` whose process is still
   alive.
-- **Launching** replaces `myclaude` with `claude` (`exec`), so there is no wrapper process
-  left over, and signals and the terminal go straight to claude.
+- **Launching** runs `claude` under the holder (see *Live sessions*): one small Python
+  process that relays bytes between claude's pseudo-terminal, your terminal and any
+  attached terminals. Without a terminal (stdin or stdout not a tty) or with
+  `MYCLAUDE_HOLD=0` it replaces itself with `claude` (`exec`) as before.
+- **The socket protocol** is frames of one type byte, a 4-byte length and a payload:
+  hello / input / window size from a viewer; output / size / exit from the holder. A viewer
+  that stops reading is dropped, never the session.
 - **Autostart** starts the first Ptyxis window detached and waits for it to register on the
   session bus before adding tabs (a first Ptyxis instance never returns otherwise).
 
 ## Tests
 
 ```sh
-pip install pexpect          # the only test dependency
+pip install pexpect          # the only test dependency (pins tests)
 python3 tests/test_myclaude_pins.py
+python3 tests/test_myclaude_live.py    # standard library only
 ```
 
 The test builds a throwaway `HOME` with two profiles and a few sessions, puts a fake
@@ -360,6 +469,14 @@ terminal UI with keystrokes. It covers pinning, the pinned view, `--pins`, `--la
 `--autostart --dry-run`, the login entry, the all-folders folder column, the shell
 function moving the shell, and `--resume-session`. It touches nothing outside its temp
 folder.
+
+`test_myclaude_live.py` runs the holder around a tiny fake terminal program that prints its
+size whenever it changes and echoes what it reads, and attaches viewers through real
+pseudo-terminals. It checks pass-through, attaching, the size rule (attach takes the size,
+typing takes it back, `--watch` never types or resizes, the size returns after a detach),
+terminal answers not counting as typing, `Ctrl+\` twice, `Ctrl+Z` and `fg` in a real
+shell, the socket's permissions, `--live --json`, clean-up when the program ends, and the
+whole path through the picker: start a session, find it with `R`, attach with `Enter`.
 
 ## Troubleshooting
 
@@ -375,6 +492,14 @@ folder.
   `myclaude --autostart --dry-run`.
 - **The shell did not move.** Open a new terminal after adding the `eval` line, and check
   `type myclaude` says it is a function.
+- **`R` says a machine is unreachable.** Try `ssh -o BatchMode=yes <machine> true`: it
+  must log in without asking anything. Then `ssh <machine> myclaude --live` must work
+  there.
+- **A live session says "not mirrorable".** It was started before this version, or with
+  plain `claude`. Quit it and resume it through `myclaude`.
+- **The attached screen looks garbled.** Your window is a different size and someone else
+  is driving: type a character and delete it to take the
+  size, or make a view-only window bigger.
 - **`Invalid cross-device link`.** `~/.claude` and the profiles are on different
   filesystems; hard links cannot span them.
 
@@ -382,6 +507,7 @@ folder.
 
 - Pins at login need GNOME and Ptyxis; other terminals are not supported yet.
 - Shell integration covers bash and zsh, not fish.
+- Live sessions on other machines need ssh between them; Windows is not supported.
 - `myclaude` relies on Claude Code's on-disk layout (`projects/`, `sessions/`,
   `file-history/`). It is not an official interface and may change with a Claude Code
   release.
