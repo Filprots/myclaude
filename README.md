@@ -90,7 +90,8 @@ works, but:
 - **Profile overview.** Each profile is shown as a claude.ai login or an API-key profile,
   and marked when it is not logged in or has no key yet.
 - **No dependencies.** Two files (`myclaude` and `myclaude_live.py`, kept side by side), the
-  Python 3 standard library, nothing to install with pip.
+  Python 3 standard library, nothing to install with pip (the optional manual test harness
+  uses `pyte` in its own venv).
 
 ## Requirements
 
@@ -320,8 +321,31 @@ under a small **holder**: claude runs on the holder's own pseudo-terminal, and t
 passes everything through to the terminal you started it in. Nothing changes there: same
 keys, colours, mouse, clipboard. The holder also listens on a unix socket,
 `~/.claude-profiles/live/<pid>.sock`, readable and writable only by you. `myclaude --attach`
-connects a terminal to that socket. For another machine, it runs `ssh -t <machine>
-myclaude --attach <id>`: ssh logs in and encrypts, and no network port is opened.
+connects a terminal to that socket. For another machine, it runs `ssh <machine> myclaude
+--bridge <id>`, which only relays bytes between ssh and the socket; your terminal and the
+viewer stay on your machine. ssh logs in and encrypts, and no network port is opened.
+
+A terminal that attaches later first gets the terminal modes claude has switched on
+(bracketed paste, cursor keys, focus reports, the alternate screen, kitty keyboard /
+modifyOtherKeys), so pasting and keys behave as in the starting terminal. Detaching switches
+them off again and leaves your shell screen as it was.
+
+### Images from the machine you are on
+
+Claude reads a pasted image (`Ctrl+V`) from the clipboard of the machine it runs on, and a
+dragged-in file names a path on your computer. So when you are attached **from another
+machine**, myclaude handles both on your side:
+
+- `Ctrl+V` with an image on **your** clipboard (Wayland `wl-paste`, or X11 `xclip`) sends the
+  image to the session's machine; the holder saves it in `~/.claude-profiles/live/pastes/`
+  (owner only) and pastes its path, and claude attaches it (`[Image #1]`). With no image on
+  your clipboard, `Ctrl+V` goes to claude unchanged.
+- Dropping image files (png, jpg, gif, webp) into the terminal sends them the same way.
+- The saved images are deleted when the session ends.
+
+On the same machine nothing is intercepted: claude already sees your clipboard and files.
+Voice input (hold Space) records with the microphone of the machine claude runs on; it is
+not forwarded.
 
 ### The size of the screen
 
@@ -338,7 +362,9 @@ columns in one window and 80 in another. So the session has one size, and the ru
 - When the driver detaches, the size goes back to the terminal where the session started.
 - `--watch` (or `w` in the live list) attaches **view only**: it never types and never
   changes the size. Its window title says which size the session has and who set it, and
-  warns when your window is smaller than that (make it bigger to see everything).
+  warns when your window is smaller than that (make it bigger to see everything), with
+  claude's own title inside it. Mouse reporting is off in a watch window, so the mouse
+  selects text there.
 
 Answers a terminal sends by itself (to claude's questions about the terminal, focus in or
 out) are not "typing": only the original terminal answers claude, and they never move the
@@ -355,7 +381,9 @@ size.
 
 A machine that does not answer is listed as unreachable with ssh's reason. ssh must log in
 without a prompt (a key, `BatchMode`), as the user who runs the sessions there. On the
-remote side `myclaude` is looked up on `PATH`, then in `~/.local/bin`.
+remote side `myclaude` is looked up on `PATH`, then in `~/.local/bin`; `myclaude` itself
+finds `claude` the same way (also `~/.claude/local`), so it works from a plain
+`ssh <machine> myclaude …` too.
 
 ### Ctrl+Z
 
@@ -374,6 +402,8 @@ suspend the session.
   attached is in its history (`Ctrl+O`, the transcript), not in your scrollback.
 - A view-only window smaller than the session shows it wrapped. Make the window bigger, or
   attach interactively so the session takes your size.
+- Images from another machine need `wl-paste` or `xclip` there; macOS clipboards are not read
+  yet (dropping a file works).
 - Closing the original terminal ends the session, as it always did; attached terminals
   are told.
 - `MYCLAUDE_HOLD=0` starts claude without a holder (the old `exec`).
@@ -395,6 +425,7 @@ suspend the session.
 | `myclaude --live [--remote] [--json]` | the sessions running now on this machine (and, with `--remote`, on your other machines); `--json` is what `R` asks the other machines for |
 | `myclaude --attach [machine:]<id> [--watch]` | attach this terminal to a live session; `<id>` is a session id (a unique prefix is enough) or a holder pid; `Ctrl+\` twice detaches |
 | `myclaude --hosts` | the machines `R` and `--remote` ask |
+| `myclaude --bridge <id>` | relay a holder's socket over stdin/stdout (what `--attach machine:id` runs there over ssh) |
 | `myclaude --help` | short help |
 
 ## Files myclaude reads and writes
@@ -476,7 +507,26 @@ pseudo-terminals. It checks pass-through, attaching, the size rule (attach takes
 typing takes it back, `--watch` never types or resizes, the size returns after a detach),
 terminal answers not counting as typing, `Ctrl+\` twice, `Ctrl+Z` and `fg` in a real
 shell, the socket's permissions, `--live --json`, clean-up when the program ends, and the
-whole path through the picker: start a session, find it with `R`, attach with `Enter`.
+whole path through the picker: start a session, find it with `R`, attach with `Enter`. It also
+covers the terminal modes a late viewer gets, the watch title and mouse, a viewer through
+`--bridge` sending an image from its clipboard and a dropped image file, `Ctrl+V` without an
+image, and finding `claude` in `~/.local/bin` past a dead link on `PATH`.
+
+`tests/tools/ptyd` is a harness for checking the real Claude Code by hand: named terminals of
+any size whose screens you can read row by row (it uses `pyte`, which `tests/tools/ptyd`
+installs into `tests/tools/.venv` on first use).
+
+```sh
+tests/tools/ptyd serve &
+tests/tools/ptyd spawn A 120 40 && tests/tools/ptyd send A 'myclaude\r'
+tests/tools/ptyd spawn B 80 24  && tests/tools/ptyd send B 'myclaude --attach <id>\r'
+tests/tools/ptyd screen B        # what B shows; also: wait, diff A B, resize, typelat
+tests/tools/ptyd quit
+```
+
+Two things to know when driving Claude Code with it: Claude runs in the alternate screen
+with mouse tracking (scroll its history with wheel events, not the terminal's scrollback),
+and it puts a no-break space after the `❯` prompt.
 
 ## Troubleshooting
 

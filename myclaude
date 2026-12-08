@@ -165,6 +165,23 @@ def cycle_field(pin, field, step, profs):
 
 
 # ---------------------------------------------------------------- launching
+def find_claude():
+    """The claude executable: on PATH, else where its installers put it. A plain `ssh host cmd`
+    has no ~/.local/bin on PATH, and PATH can hold a dead link (a removed snap)."""
+    import shutil
+    for d in os.environ.get("PATH", "").split(os.pathsep) + [
+            os.path.join(HOME, ".local", "bin"), os.path.join(HOME, ".claude", "local"),
+            os.path.join(HOME, "bin"), "/usr/local/bin", "/opt/homebrew/bin"]:
+        p = os.path.join(d, "claude") if d else ""
+        if p and os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    found = shutil.which("claude")
+    if found:
+        return found
+    sys.exit("myclaude: claude not found (not on PATH, not in ~/.local/bin or ~/.claude/local). "
+             "Install Claude Code, or start myclaude from a login shell.")
+
+
 def launch(sess, pname, pdir, model=None, cwd=None, extra=()):
     """exec claude with the profile: resume sess (made resumable there first) or start new in cwd."""
     env = dict(os.environ)
@@ -172,7 +189,7 @@ def launch(sess, pname, pdir, model=None, cwd=None, extra=()):
         env.pop("CLAUDE_CONFIG_DIR", None)
     else:
         env["CLAUDE_CONFIG_DIR"] = pdir
-    cmd = ["claude"]
+    cmd = [find_claude()]
     if model:
         cmd += ["--model", model]
     if sess:
@@ -332,9 +349,15 @@ def cmd_live(args):
         if not rs:
             print("   no live sessions")
         for r in rs:
-            size = f"{r['cols']}x{r['rows']}" if r["mirror"] else "not mirrorable (started before myclaude live)"
-            tgt = (h + ":" if h else "") + r["sid"][:8]
-            print(f"   {tgt:<28} {r['profile'][:14]:<14} {size:<12} {short_path(r['cwd'], 30):<30}  {r['title']}")
+            tgt = (h + ":" if h else "") + (r["sid"][:8] or str(r["pid"]))
+            if r["mirror"]:
+                size = f"{r['cols']}x{r['rows']} set by {r['driver'] or '?'}"
+                if r["viewers"]:
+                    size += " · attached: " + ", ".join(r["viewers"])
+            else:
+                size = "not attachable: not started through myclaude (or by an older one)"
+            print(f"   {tgt:<28} {r['profile'][:14]:<14} {short_path(r['cwd'], 30):<30}  {r['title']}")
+            print(f"   {'':<28} {size}")
 
 
 def cmd_attach(args):
@@ -344,11 +367,23 @@ def cmd_attach(args):
     watch = "--watch" in args
     if ":" in ident:
         host, ident = ident.split(":", 1)
-        return myclaude_live.attach_remote(host, ident, watch)
+        sys.exit(myclaude_live.attach_remote(host, ident, watch))
     who = args[args.index("--who") + 1] if "--who" in args else None
     by_child = {v[1]: k for k, v in live_sessions(profiles()).items()}
     m = myclaude_live.find_holder(ident, by_child)
-    sys.exit(myclaude_live.attach(m["sock"], watch, who))
+    try:
+        conn = myclaude_live.SockConn(m["sock"])
+    except OSError as e:
+        sys.exit(f"myclaude: cannot attach: {e}")
+    sys.exit(myclaude_live.attach(conn, watch, who))
+
+
+def cmd_bridge(args):
+    """--bridge <id>: what `myclaude --attach machine:id` runs on the session's machine over ssh."""
+    import myclaude_live
+    by_child = {v[1]: k for k, v in live_sessions(profiles()).items()}
+    m = myclaude_live.find_holder(args[args.index("--bridge") + 1], by_child)
+    sys.exit(myclaude_live.bridge(m["sock"]))
 
 
 def cmd_pins():
@@ -776,10 +811,10 @@ def run_ui(scr, cwd, all_folders):
                 if "error" in r:
                     put(y0, 0, "This machine did not answer over ssh (no key, offline, or myclaude not installed there).")
                 elif not r["mirror"]:
-                    put(y0, 0, "Started before myclaude live (or without myclaude): it cannot be attached. "
-                        "Restart it through myclaude once.", curses.A_DIM)
+                    put(y0, 0, "Not started through myclaude (or by an older one): it cannot be attached. "
+                        "Quit it and resume it through myclaude.", curses.A_DIM)
                 else:
-                    put(y0, 0, f"size set by {r['driver'] or '?'}" + (f" · watching: {', '.join(r['viewers'])}" if r["viewers"] else "")
+                    put(y0, 0, f"size set by {r['driver'] or '?'}" + (f" · attached: {', '.join(r['viewers'])}" if r["viewers"] else "")
                         + " · attaching makes it your size; detach with Ctrl+\\ twice", CY)
             else:
                 put(3, 3, "No live sessions found.", curses.A_DIM)
@@ -934,6 +969,8 @@ def main():
         return cmd_live(args)
     if "--attach" in args:
         return cmd_attach(args)
+    if "--bridge" in args:
+        return cmd_bridge(args)
     if "--hosts" in args:
         import myclaude_live
         print("\n".join(myclaude_live.hosts()))
@@ -949,7 +986,7 @@ def main():
         import myclaude_live
         _, host, ident, watch = res
         if host:
-            return myclaude_live.attach_remote(host, ident, watch)
+            sys.exit(myclaude_live.attach_remote(host, ident, watch))
         return cmd_attach(["--attach", ident] + (["--watch"] if watch else []))
     sess, (pname, pdir, kind) = res
     st = load_state()

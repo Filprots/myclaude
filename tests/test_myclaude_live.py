@@ -9,10 +9,12 @@ terminal sees the output, typing moves the size to the typist, --watch never typ
 resizes, the size returns when a driver detaches, Ctrl+\\ twice detaches, the socket is
 owner-only, --live --json lists the holder, and the holder cleans up when the program ends.
 """
-import fcntl, json, os, pty, select, signal, stat, struct, subprocess, sys, tempfile, termios, time
+import fcntl, json, os, pty, re, select, signal, stat, struct, subprocess, sys, tempfile, termios, time
 
 REPO = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
 T = tempfile.mkdtemp(prefix="myclaude-live-test-")
+import atexit, shutil
+atexit.register(shutil.rmtree, T, True)  # also after a crash
 PROFS = os.path.join(T, "profiles")
 os.makedirs(PROFS)
 FAKE = os.path.join(T, "fake_tui.py")
@@ -25,6 +27,7 @@ def show(*_):
     os.write(1, ("\x1b[2J\x1b[HSIZE=%dx%d\r\n" % size()).encode())
 signal.signal(signal.SIGWINCH, show)
 tty.setraw(0)
+os.write(1, b"\x1b[?2004h\x1b[?1h\x1b[>1u")  # bracketed paste, app cursor keys, kitty flags
 show()
 while True:
     try:
@@ -33,6 +36,10 @@ while True:
         continue
     if not d or b"Q" in d:
         break
+    if b"T" in d:
+        os.write(1, b"\x1b]0;* Busy title\x07")
+    if b"M" in d:
+        os.write(1, b"\x1b[?1000;1006h")
     os.write(1, b"GOT[" + d + b"]\r\n")
 ''')
 fails = []
@@ -40,7 +47,7 @@ ENV = dict(os.environ, CLAUDE_PROFILES_DIR=PROFS, PYTHONPATH=REPO)
 
 
 def check(name, ok, detail=""):
-    print(("ok   " if ok else "FAIL ") + name + ("" if ok else "  " + detail))
+    print(("ok   " if ok else "FAIL ") + name + ("" if ok else "  " + str(detail)))
     if not ok:
         fails.append(name)
 
@@ -101,8 +108,11 @@ class Term:
 
 HOLD = [sys.executable, "-c", "import os,sys,myclaude_live; myclaude_live.host(sys.argv[1:], dict(os.environ), "
         "{'sid':'cafe0000-1111','profile':'p1','cwd':'/x','title':'fake'})", sys.executable, FAKE]
-ATTACH = [sys.executable, "-c", "import sys,myclaude_live; sys.exit(myclaude_live.attach(sys.argv[1], "
-          "sys.argv[2]=='ro', 'tester-' + sys.argv[2]))"]
+ATTACH = [sys.executable, "-c", "import sys,myclaude_live; sys.exit(myclaude_live.attach(myclaude_live.SockConn("
+          "sys.argv[1]), sys.argv[2]=='ro', 'tester-' + sys.argv[2]))"]
+# a viewer "on another machine": the frames go through `myclaude --bridge` (here without ssh)
+BRIDGED = [sys.executable, "-c", "import sys,myclaude_live; sys.exit(myclaude_live.attach(myclaude_live.PipeConn("
+           "[sys.argv[1], '--bridge', sys.argv[2]]), False, 'tester-remote', remote=True))"]
 
 owner = Term(HOLD, 100, 30)
 check("owner terminal sees the program at its own size", owner.wait_for("SIZE=100x30"), owner.buf[-200:])
@@ -121,6 +131,8 @@ check("meta names the session and size", meta["sid"] == "cafe0000-1111" and (met
 # an interactive viewer takes the size at once
 v1 = Term(ATTACH + [sock, "rw"], 80, 20)
 check("interactive viewer gets a repaint at its size", v1.wait_for("SIZE=80x20"), v1.buf[-200:])
+check("a late viewer gets claude's terminal modes (bracketed paste, cursor keys, kitty)",
+      all(x in v1.buf for x in (b"\x1b[?2004h", b"\x1b[?1h", b"\x1b[>1u")), v1.buf[:200])
 owner.pump()
 check("owner sees the size the viewer set", owner.last_size() == "80x20", owner.last_size())
 v1.send(b"from-v1")
@@ -146,6 +158,11 @@ owner.pump()
 check("watcher typing is ignored", b"GOT[nope]" not in owner.buf)
 check("watcher resize is ignored", owner.last_size() == "100x30", owner.last_size())
 check("watcher window title says the source size", b"myclaude watch" in w.buf and b"100x30" in w.buf)
+owner.send(b"TM")
+w.pump(0.6)
+check("watch keeps its title, with claude's title inside", b"myclaude watch \xc2\xb7 * Busy title \xc2\xb7 100x30" in w.buf
+      and b"\x1b]0;* Busy title" not in w.buf, w.buf[-300:])
+check("watch drops mouse reporting (the mouse selects text there)", b"1000" not in w.buf.split(b"Busy title")[-1], w.buf[-200:])
 
 # a viewer terminal's automatic answers (device attributes, focus) are not typing
 v1.send(b"\x1b[?1;2c\x1b[I")
@@ -163,6 +180,8 @@ v1.send(b"\x1c")
 time.sleep(0.2)
 v1.send(b"\x1c")
 check("Ctrl+\\ twice detaches the viewer", v1.exited() and b"detached" in v1.buf, v1.buf[-200:])
+check("detach resets the viewer's terminal (leaves the alternate screen, paste mode off)",
+      b"\x1b[?2004l" in v1.buf and b"\x1b[?1049l" in v1.buf.split(b"detached")[0][-300:])
 check("size returns to the owner after the driver detaches", owner.wait_for("SIZE=100x30") and owner.last_size() == "100x30", owner.last_size())
 
 # a single Ctrl+\ followed by something else is passed through
@@ -172,6 +191,43 @@ w2.send(b"\x1c")
 time.sleep(0.1)
 w2.send(b"z")
 check("a lone Ctrl+\\ is passed on to the program", owner.wait_for("GOT[\x1cz]") or owner.wait_for("GOT[\x1c]"))
+
+# images from "another machine": Ctrl+V reads the viewer's clipboard, a dropped file is sent too
+FAKEBIN = os.path.join(T, "fakebin")
+os.makedirs(FAKEBIN)
+PNG = b"\x89PNG\r\n\x1a\nfake-image-bytes"
+open(os.path.join(T, "clip.png"), "wb").write(PNG)
+open(os.path.join(FAKEBIN, "wl-paste"), "w").write(
+    "#!/bin/sh\n[ -f %s/noclip ] && exit 1\ncase \"$1\" in --list-types) echo text/plain; echo image/png;; *) cat %s/clip.png;; esac\n"
+    % (T, T))
+os.chmod(os.path.join(FAKEBIN, "wl-paste"), 0o755)
+saved = dict(ENV)
+ENV.update(PATH=FAKEBIN + ":" + ENV["PATH"], WAYLAND_DISPLAY="wayland-test")
+pid = os.path.basename(sock)[:-5]
+r = Term(BRIDGED + [os.path.join(REPO, "myclaude"), pid], 100, 30)
+check("a viewer through --bridge attaches", r.wait_for("SIZE=100x30", 6), r.buf[-300:])
+n = len(owner.buf)
+r.send(b"\x16")
+got = owner.wait_for("GOT[\x1b[200~") and owner.wait_for("\x1b[201~]")
+pasted = re.findall(rb"\x1b\[200~(\S+\.png) \x1b\[201~", owner.buf[n:])
+check("Ctrl+V with an image on the viewer's clipboard pastes a path on the session's machine",
+      got and pasted and open(pasted[0], "rb").read() == PNG and stat.S_IMODE(os.stat(pasted[0]).st_mode) == 0o600,
+      owner.buf[n:][-300:])
+n = len(owner.buf)
+r.send(b"\x1b[200~" + os.path.join(T, "clip.png").encode() + b"\x1b[201~")
+owner.pump(1.5)
+dropped = re.findall(rb"\x1b\[200~(\S+\.png) \x1b\[201~", owner.buf[n:])
+check("a dropped local image file is sent and pasted as a path on the session's machine",
+      dropped and os.path.dirname(dropped[0]) == os.path.join(PROFS, "live", "pastes").encode() and open(dropped[0], "rb").read() == PNG,
+      owner.buf[n:][-300:])
+open(os.path.join(T, "noclip"), "w").close()
+n = len(owner.buf)
+r.send(b"\x16")
+owner.pump(1.5)
+check("Ctrl+V with no image on the clipboard goes on to claude unchanged", b"GOT[\x16]" in owner.buf[n:], owner.buf[n:][-200:])
+r.send(b"\x1c\x1c")
+r.exited()
+ENV.clear(); ENV.update(saved)
 
 # the --live listing (fake claude session file so the child maps to a session)
 out = subprocess.run([os.path.join(REPO, "myclaude"), "--live", "--json"], capture_output=True, text=True, env=ENV)
@@ -185,7 +241,8 @@ check("--live --json lists the held session", any(r["mirror"] and r["sid"] == "c
 owner.send(b"Q")
 check("owner's holder exits with the program", owner.exited())
 check("viewers are told the session ended", w.exited() and b"session ended" in w.buf and w2.exited())
-check("socket and meta are removed", not [f for f in os.listdir(live) if not f.startswith(".")], str(os.listdir(live)))
+check("socket, meta and pasted images are removed", not [f for f in os.listdir(live) if f != "pastes"]
+      and not os.listdir(os.path.join(live, "pastes")), str(os.listdir(live)))
 
 # Ctrl+Z in the starting terminal suspends claude and the holder to the shell; fg resumes
 sh = Term(["bash", "--norc", "-i"], 100, 30)
@@ -213,19 +270,24 @@ sh.exited()
 # a second picker finds it with R and attaches with Enter
 H = os.path.join(T, "home")
 os.makedirs(os.path.join(H, ".claude-profiles", "p1", "projects"))
-os.makedirs(os.path.join(T, "bin")); os.makedirs(os.path.join(T, "work"))
-open(os.path.join(T, "bin", "claude"), "w").write("#!" + sys.executable + "\n" + open(FAKE).read())
-os.chmod(os.path.join(T, "bin", "claude"), 0o755)
+os.makedirs(os.path.join(H, ".local", "bin")); os.makedirs(os.path.join(T, "work"))
+open(os.path.join(H, ".local", "bin", "claude"), "w").write("#!" + sys.executable + "\n" + open(FAKE).read())
+os.chmod(os.path.join(H, ".local", "bin", "claude"), 0o755)
+os.makedirs(os.path.join(T, "bin"))
+os.symlink("/nonexistent/claude", os.path.join(T, "bin", "claude"))  # a dead link on PATH, like a removed snap
 open(os.path.join(H, ".claude-profiles", "myclaude-hosts.conf"), "w").write("nonexistent-host.invalid\n")
 ENV.clear()
-ENV.update(os.environ, HOME=H, PATH=os.path.join(T, "bin") + ":" + os.environ["PATH"],
+CLEAN_PATH = ":".join(d for d in os.environ["PATH"].split(":")  # no real claude may be found
+                      if d and not os.path.exists(os.path.join(d, "claude")))
+ENV.update(os.environ, HOME=H, PATH=os.path.join(T, "bin") + ":" + CLEAN_PATH,
            CLAUDE_PROFILES_DIR=os.path.join(H, ".claude-profiles"), TERM="xterm-256color")
 ENV.pop("PYTHONPATH", None)
 os.chdir(os.path.join(T, "work"))
 MC = os.path.join(REPO, "myclaude")
 o = Term([MC], 110, 35)
 o.wait_for("New session"); o.send(b"\r"); o.wait_for("Pick a profile"); o.send(b"\r")
-check("the picker starts claude held, at the terminal's size", o.wait_for("SIZE=110x35"), o.buf[-300:])
+check("the picker starts claude held, at the terminal's size (found in ~/.local/bin past a dead PATH link)",
+      o.wait_for("SIZE=110x35"), o.buf[-300:])
 v = Term([MC], 90, 28)
 v.wait_for("New session"); v.send(b"R")
 check("R lists the live session on this machine", v.wait_for("(here)", 15) and v.wait_for("110x35", 5), v.buf[-500:])

@@ -10,7 +10,13 @@ size; claude redraws for it. A view-only viewer (--watch) never types and never 
 
 Protocol on the socket: frames of 1 type byte + 4 byte big-endian length + payload.
   viewer -> holder   H hello (json: mode rw|ro, cols, rows, who)   I input   W size (json)
+                     P image (json header line {"ext": "png"}, newline, the image bytes)
   holder -> viewer   O output   S size (json: cols, rows, driver)   X exit (json: code)
+
+A viewer on another machine speaks the same frames through `ssh <machine> myclaude --bridge
+<id>`, which only relays bytes between ssh and the socket. Its own terminal stays local, so it
+can send an image from ITS clipboard (Ctrl+V) or a dropped image file: the holder saves it on
+the session's machine and pastes the path, which claude attaches.
 """
 import errno, fcntl, json, os, pty, re, selectors, signal, socket, struct, subprocess, sys, termios, \
     threading, time, tty
@@ -20,6 +26,9 @@ PROFILES_DIR = os.environ.get("CLAUDE_PROFILES_DIR", os.path.join(HOME, ".claude
 LIVE_DIR = os.path.join(PROFILES_DIR, "live")
 HOSTS_CONF = os.path.join(PROFILES_DIR, "myclaude-hosts.conf")
 DETACH = b"\x1c"  # Ctrl+\ twice detaches a viewer
+PASTE_DIR = os.path.join(LIVE_DIR, "pastes")
+IMAGE_MAX = 30 << 20
+IMAGE_EXT = ("png", "jpg", "jpeg", "gif", "webp")
 LOCAL = "local"
 
 
@@ -79,6 +88,58 @@ def set_size(fd, cols, rows):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
+# Terminal modes claude switches on its pty. A viewer that attaches later gets the current set
+# first, so its terminal behaves like the starting one (bracketed paste, cursor keys, mouse,
+# focus, alternate screen, kitty keyboard / modifyOtherKeys).
+MODE_SEQ = re.compile(rb"\x1b\[\?([\d;]+)([hl])|\x1b\[([<>=])([\d;]*)u|\x1b\[>4(?:;(\d+))?m")
+TRACKED = (1049, 1047, 47, 1, 25, 1000, 1002, 1003, 1005, 1006, 1015, 1004, 2004, 2031)
+MOUSE = {"1000", "1002", "1003", "1005", "1006", "1015"}
+RESET = (b"\x1b[=0;1u\x1b[>4m\x1b[?1l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l"
+         b"\x1b[?1004l\x1b[?2004l\x1b[?2031l\x1b[0m\x1b[?25h\x1b[?1049l")
+
+
+class Modes:
+    def __init__(self):
+        self.on, self.kitty, self.mok, self.carry = {}, [], None, b""
+
+    def feed(self, data):
+        data, self.carry = self.carry + data, b""
+        i = data.rfind(b"\x1b")
+        if i >= 0 and len(data) - i < 64 and re.fullmatch(rb"\x1b(\[[\d;?<>=]*)?", data[i:]):
+            self.carry, data = data[i:], data[:i]  # a sequence cut in two by the read
+        for m in MODE_SEQ.finditer(data):
+            if m.group(1):
+                for n in m.group(1).split(b";"):
+                    if n.isdigit() and int(n) in TRACKED:
+                        self.on[int(n)] = m.group(2) == b"h"
+            elif m.group(3):
+                args = [int(x) for x in m.group(4).split(b";") if x.isdigit()]
+                if m.group(3) == b">":
+                    self.kitty.append(args[0] if args else 0)
+                elif m.group(3) == b"<":
+                    del self.kitty[len(self.kitty) - min(len(self.kitty), args[0] if args else 1):]
+                elif self.kitty:
+                    self.kitty[-1] = args[0] if args else 0
+                else:
+                    self.kitty.append(args[0] if args else 0)
+            else:
+                self.mok = int(m.group(5)) if m.group(5) else None
+
+    def replay(self):
+        out = b""
+        alt = [n for n in (1049, 1047, 47) if self.on.get(n)]
+        if alt:
+            out += b"\x1b[?%dh" % alt[0]
+        for n in TRACKED:
+            if n not in (1049, 1047, 47) and n in self.on:
+                out += b"\x1b[?%d%s" % (n, b"h" if self.on[n] else b"l")
+        for f in self.kitty:
+            out += b"\x1b[>%du" % f
+        if self.mok is not None:
+            out += b"\x1b[>4;%dm" % self.mok
+        return out
+
+
 def alive(pid):
     try:
         os.kill(pid, 0)
@@ -101,6 +162,8 @@ class Holder:
         self.sel = selectors.DefaultSelector()
         self.wake_r, self.wake_w = os.pipe()
         self.local_gone = False
+        self.modes = Modes()
+        self.pastes = []
 
     # paths
     def paths(self):
@@ -194,7 +257,7 @@ class Holder:
                     s.close()
                 except OSError:
                     pass
-            for p in (self.sock_path, self.meta_path):
+            for p in [self.sock_path, self.meta_path] + self.pastes:
                 try:
                     os.unlink(p)
                 except FileNotFoundError:
@@ -224,6 +287,7 @@ class Holder:
                         data = b""
                     if not data:
                         return self.reap()
+                    self.modes.feed(data)
                     if not self.local_gone:
                         self.write_local(data)
                     for v in self.viewers.values():
@@ -317,6 +381,7 @@ class Holder:
                 h = json.loads(payload or b"{}")
                 v.update(mode="rw" if h.get("mode") == "rw" else "ro", cols=int(h.get("cols", 80)),
                          rows=int(h.get("rows", 24)), who=str(h.get("who", "viewer"))[:60], hello=True)
+                v["out"] += frame(b"O", self.modes.replay())
                 v["out"] += frame(b"S", {"cols": self.size[0], "rows": self.size[1], "driver": self.driver_name()})
                 if v["mode"] == "rw":  # attaching to work is an intent: take the size now
                     self.driver = s
@@ -328,11 +393,34 @@ class Holder:
                 v["cols"], v["rows"] = int(w["cols"]), int(w["rows"])
                 if self.driver is s:
                     self.resize(v["cols"], v["rows"])
+            elif kind == b"P" and v["mode"] == "rw":
+                self.take_drive(s)
+                self.paste_image(payload)
             elif kind == b"I" and v["mode"] == "rw":
                 payload = CTRL_Z.sub(b"", typed(payload))
                 if payload:
                     self.take_drive(s)
                     os.write(self.master, payload)
+
+    def paste_image(self, payload):
+        """An image from a viewer's machine: save it here and paste its path; claude attaches it."""
+        head, _, data = payload.partition(b"\n")
+        try:
+            ext = json.loads(head).get("ext", "png").lower()
+        except ValueError:
+            return
+        if ext not in IMAGE_EXT or not data or len(data) > IMAGE_MAX:
+            return
+        os.makedirs(PASTE_DIR, mode=0o700, exist_ok=True)
+        path = os.path.join(PASTE_DIR, f"{os.getpid()}-{len(self.pastes) + 1}-{int(time.time())}.{ext}")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        self.pastes.append(path)
+        text = path.encode() + b" "
+        if self.modes.on.get(2004):
+            text = b"\x1b[200~" + text + b"\x1b[201~"
+        os.write(self.master, text)
 
     def drop(self, s):
         self.viewers.pop(s, None)
@@ -406,31 +494,170 @@ def find_holder(ident, sessions_of_child):
 
 
 # ---------------------------------------------------------------- the viewer
-def attach(sock_path, watch=False, who=None):
-    """Attach this terminal to a holder's socket until detach (Ctrl+\\ twice) or the session ends."""
+class SockConn:
+    """The holder's socket on this machine."""
+    def __init__(self, path):
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.s.connect(path)
+
+    def fileno(self):
+        return self.s.fileno()
+
+    def sendall(self, b):
+        self.s.sendall(b)
+
+    def recv(self, n):
+        return self.s.recv(n)
+
+    def close(self):
+        self.s.close()
+
+    def why(self):
+        return ""
+
+
+class PipeConn:
+    """The holder's socket on another machine, through `ssh <machine> myclaude --bridge <id>`."""
+    def __init__(self, argv):
+        self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, bufsize=0)
+
+    def fileno(self):
+        return self.p.stdout.fileno()
+
+    def sendall(self, b):
+        self.p.stdin.write(b)
+        self.p.stdin.flush()
+
+    def recv(self, n):
+        return os.read(self.p.stdout.fileno(), n)
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.p.wait(3)
+        except subprocess.TimeoutExpired:
+            self.p.terminate()
+
+    def why(self):
+        try:
+            return (self.p.stderr.read() or b"").decode(errors="replace").strip()
+        except Exception:
+            return ""
+
+
+CTRL_V = re.compile(rb"\x16|\x1b\[118;5u|\x1b\[27;5;118~")
+PASTE = re.compile(rb"\x1b\[200~(.*?)\x1b\[201~", re.S)
+TITLE = re.compile(rb"\x1b\][012];(.*?)(?:\x07|\x1b\\)", re.S)
+MOUSE_ON = re.compile(rb"\x1b\[\?([\d;]+)h")
+
+
+def clipboard_image():
+    """(ext, bytes) of an image on this machine's clipboard, or None (Wayland or X11)."""
+    tools = []
+    if os.environ.get("WAYLAND_DISPLAY"):
+        tools.append((["wl-paste", "--list-types"], lambda t: ["wl-paste", "--no-newline", "--type", t]))
+    if os.environ.get("DISPLAY"):
+        tools.append((["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"],
+                      lambda t: ["xclip", "-selection", "clipboard", "-t", t, "-o"]))
+    for lst, get in tools:
+        try:
+            types = subprocess.run(lst, capture_output=True, text=True, timeout=3).stdout.split()
+            for t in ("image/png", "image/jpeg", "image/webp", "image/gif"):
+                if t in types:
+                    data = subprocess.run(get(t), capture_output=True, timeout=10).stdout
+                    if data:
+                        return t.split("/")[1].replace("jpeg", "jpg"), data
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None
+
+
+def dropped_images(text):
+    """Local image files a terminal pasted as a drop (paths, quoted or file:// URIs), else None."""
+    import shlex, urllib.parse
+    try:
+        words = shlex.split(text.decode(errors="replace"))
+    except ValueError:
+        return None
+    paths = []
+    for w in words:
+        if w.startswith("file://"):
+            w = urllib.parse.unquote(urllib.parse.urlparse(w).path)
+        w = os.path.expanduser(w)
+        if not (os.path.isfile(w) and w.rsplit(".", 1)[-1].lower() in IMAGE_EXT):
+            return None
+        paths.append(w)
+    return paths or None
+
+
+def image_frame(ext, data):
+    return frame(b"P", json.dumps({"ext": ext}).encode() + b"\n" + data)
+
+
+def attach(conn, watch=False, who=None, remote=False):
+    """Attach this terminal to a holder until detach (Ctrl+\\ twice) or the session ends.
+    remote: the holder is on another machine — Ctrl+V and dropped image files send this
+    machine's image there."""
     fd = sys.stdin.fileno()
     if not os.isatty(fd):
         sys.exit("myclaude: --attach needs a terminal")
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        s.connect(sock_path)
-    except OSError as e:
-        sys.exit(f"myclaude: cannot attach: {e}")
     who = who or f"{os.environ.get('USER', '?')}@{socket.gethostname()}"
     cols, rows = term_size(fd)
-    s.sendall(frame(b"H", {"mode": "ro" if watch else "rw", "cols": cols, "rows": rows, "who": who}))
+    conn.sendall(frame(b"H", {"mode": "ro" if watch else "rw", "cols": cols, "rows": rows, "who": who}))
     wake_r, wake_w = os.pipe()
     signal.signal(signal.SIGWINCH, lambda *_: os.write(wake_w, b"w"))
     old = termios.tcgetattr(fd)
     tty.setraw(fd)
     out = sys.stdout.fileno()
     os.write(out, b"\x1b[H\x1b[2J")
-    reader, held_key, code, src = Reader(), 0.0, None, None
+    reader, held_key, code, src, ctitle = Reader(), 0.0, None, None, ""
     sel = selectors.DefaultSelector()
     sel.register(fd, selectors.EVENT_READ, "in")
-    sel.register(s, selectors.EVENT_READ, "sock")
+    sel.register(conn, selectors.EVENT_READ, "conn")
     sel.register(wake_r, selectors.EVENT_READ, "wake")
     reason = "detached"
+
+    def send_input(data):
+        if remote:  # images from THIS machine: Ctrl+V with an image on the clipboard, or a dropped file
+            pos = 0
+            for m in CTRL_V.finditer(data):
+                img = clipboard_image()
+                if img:  # no image here: the key goes on to claude as it is
+                    if data[pos:m.start()]:
+                        conn.sendall(frame(b"I", data[pos:m.start()]))
+                    conn.sendall(image_frame(*img))
+                    pos = m.end()
+            data = data[pos:]
+
+            def drop(m):
+                paths = dropped_images(m.group(1))
+                if not paths:
+                    return m.group(0)
+                for p in paths:
+                    conn.sendall(image_frame(p.rsplit(".", 1)[-1].lower(), open(p, "rb").read()))
+                return b""
+            data = PASTE.sub(drop, data)
+        if data:
+            conn.sendall(frame(b"I", data))
+
+    def show(data):
+        nonlocal ctitle
+        if watch:
+            def keep(m):  # claude's own title goes into ours instead of replacing it
+                nonlocal ctitle
+                ctitle = m.group(1).decode(errors="replace")
+                return b""
+            data = TITLE.sub(keep, data)
+            # no mouse reporting in a watch window: the mouse selects text there
+            data = MOUSE_ON.sub(lambda m: (b"\x1b[?" + b";".join(n for n in m.group(1).split(b";")
+                                                                 if n.decode() not in MOUSE) + b"h")
+                                if any(n.decode() not in MOUSE for n in m.group(1).split(b";")) else b"", data)
+        os.write(out, data)
+
     try:
         while code is None:
             for key, _ in sel.select():
@@ -450,40 +677,73 @@ def attach(sock_path, watch=False, who=None):
                     if data.endswith(DETACH):
                         data, held_key = data[:-1], time.time()
                     if data and not watch:
-                        s.sendall(frame(b"I", data))
+                        send_input(data)
                 elif key.data == "wake":
                     os.read(wake_r, 64)
                     cols, rows = term_size(fd)
-                    s.sendall(frame(b"W", {"cols": cols, "rows": rows}))
+                    conn.sendall(frame(b"W", {"cols": cols, "rows": rows}))
                     if watch and src:
-                        title(out, src, (cols, rows))
+                        title(out, src, (cols, rows), ctitle)
                 else:
-                    data = s.recv(65536)
+                    data = conn.recv(65536)
                     if not data:
                         code, reason = 1, "the session's holder went away"
                         break
                     for kind, payload in reader.feed(data):
                         if kind == b"O":
-                            os.write(out, payload)
+                            t0 = ctitle
+                            show(payload)
+                            if watch and src and ctitle != t0:
+                                title(out, src, term_size(fd), ctitle)
                         elif kind == b"S":
                             src = json.loads(payload)
                             if watch:
-                                title(out, src, term_size(fd))
+                                title(out, src, term_size(fd), ctitle)
                         elif kind == b"X":
                             code, reason = 0, "the session ended"
+    except (BrokenPipeError, ConnectionError):
+        code, reason = 1, "the connection was lost"
     finally:
         termios.tcsetattr(fd, termios.TCSAFLUSH, old)
-        s.close()
-    os.write(out, b"\x1b[0m\x1b[?25h\x1b[?1049l\x1b[?1000l\x1b[?1006l\x1b[?2004l\r\n")
-    print(f"myclaude: {reason}.")
+        os.write(out, RESET + b"\x1b]2;\x07\r\n")
+        conn.close()
+    why = conn.why()
+    print(f"myclaude: {reason}." + (f" ({why.splitlines()[-1]})" if why and code else ""))
     return code
 
 
-def title(out, src, mine):
+def title(out, src, mine, ctitle=""):
     """A view-only viewer: say in the window title whose size it is and whether it fits."""
     fit = "" if mine[0] >= src["cols"] and mine[1] >= src["rows"] else \
         f" — your window is smaller ({mine[0]}x{mine[1]}): enlarge it to see everything"
-    os.write(out, f"\x1b]2;myclaude watch · {src['cols']}x{src['rows']} set by {src['driver']}{fit}\x07".encode())
+    name = f"{ctitle} · " if ctitle else ""
+    os.write(out, f"\x1b]2;myclaude watch · {name}{src['cols']}x{src['rows']} set by {src['driver']}{fit}\x07".encode())
+
+
+def bridge(sock_path):
+    """--bridge: relay bytes between stdin/stdout (an ssh session) and a holder's socket."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(sock_path)
+    except OSError as e:
+        sys.exit(f"myclaude: cannot attach: {e}")
+    i, o = sys.stdin.fileno(), sys.stdout.fileno()
+    sel = selectors.DefaultSelector()
+    sel.register(i, selectors.EVENT_READ, "in")
+    sel.register(s, selectors.EVENT_READ, "sock")
+    while True:
+        for key, _ in sel.select():
+            if key.data == "in":
+                d = os.read(i, 65536)
+                if not d:
+                    return 0
+                s.sendall(d)
+            else:
+                d = s.recv(65536)
+                if not d:
+                    return 0
+                while d:
+                    d = d[os.write(o, d):]
 
 
 # ---------------------------------------------------------------- other machines
@@ -536,11 +796,9 @@ def remote_live(hostnames):
 
 
 def attach_remote(host, ident, watch=False):
-    """Attach to a session on another machine: ssh -t there and attach locally on that side."""
-    import re
+    """Attach to a session on another machine: this terminal stays here (so Ctrl+V can send an
+    image from this machine), the frames go through `ssh <machine> myclaude --bridge <id>`."""
     if not re.fullmatch(r"[A-Za-z0-9-]+", ident) or not re.fullmatch(r"[A-Za-z0-9_.@-]+", host):
         sys.exit(f"myclaude: bad host or session id: {host}:{ident}")
-    cmd = ["ssh", "-t", "-o", "ConnectTimeout=6", host,
-           REMOTE + "--attach " + ident + (" --watch" if watch else "")
-           + " --who " + re.sub(r"[^A-Za-z0-9_.@-]", "", f"{os.environ.get('USER', '?')}@{socket.gethostname()}")]
-    os.execvp("ssh", cmd)
+    conn = PipeConn(["ssh", "-o", "ConnectTimeout=6", "-o", "BatchMode=yes", host, REMOTE + "--bridge " + ident])
+    return attach(conn, watch, remote=True)
